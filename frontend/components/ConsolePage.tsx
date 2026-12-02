@@ -11,10 +11,13 @@ import {
   Copy,
   Database,
   Download,
+  Eye,
+  EyeOff,
   HardDrive,
   KeyRound,
   LayoutDashboard,
   Link2,
+  Lock,
   Mail,
   Maximize2,
   Megaphone,
@@ -26,9 +29,12 @@ import {
   Power,
   RefreshCw,
   Search,
+  Settings,
+  ShieldCheck,
   Square,
   Trash2,
   Unlink,
+  Unlock,
   UserPlus,
   Users,
   Wifi,
@@ -56,6 +62,9 @@ import {
   dispatchHardwareRingCommand,
   fetchSchoolEsp32LiveStatus,
   fetchSchoolWorkspace,
+  findCurrentActiveSchedule,
+  findNextPendingSchedule,
+  findNextUpcomingForBridge,
   getCachedSchoolsList,
   getCachedWorkspace,
   getServerSyncedNowMs,
@@ -66,20 +75,28 @@ import {
   listEsp32Devices,
   listSchoolAnnouncements,
   listSchools,
+  lockSchoolHardwareButtons,
   registerEsp32Device,
   SchoolEsp32LiveStatus,
   sendAdminVerificationEmail,
   sendSchoolUserPasswordReset,
+  setSchoolServiceLock,
   stopHardwareRingCommand,
   submitContactInquiry,
+  subscribeAllSchoolsServiceLocks,
   subscribeRealtimeConnection,
   subscribeSchoolEsp32LiveStatus,
+  subscribeSchoolServiceLock,
+  syncAutoRingFromHardwareButton,
   syncHardwareScheduleSnapshot,
+  syncLiveCurrentActivityToBridge,
   syncSchoolsRegistryToBridge,
   toSchoolBridgeKey,
   toggleBellScheduleEnabled,
   unassignEsp32Device,
+  unlockSchoolHardwareButtons,
   updateBellSchedule,
+  updateSchoolKeypadSecurity,
   updateSchoolSettings,
   updateSchoolUser,
   verifyEsp32OnlineBeforeCommand,
@@ -106,8 +123,8 @@ import {
 } from '../types';
 import { playSchoolBell, stopAllBells } from '../utils/bellAudio';
 import { fetchNetworkClockOffsetMs, getSyncedNow } from '../utils/networkTime';
+import { formatElapsedDuration, parseLocalDateTimeMs } from '../utils/scheduleDateTime';
 import { downloadAllSchoolsSchedulePdf, downloadSchoolSchedulePdf } from '../utils/schedulePdf';
-import { isOvernightTimeRange } from '../utils/scheduleTime';
 import { BellScheduleModal } from './BellScheduleModal';
 
 interface ConsolePageProps {
@@ -118,7 +135,14 @@ interface ConsolePageProps {
   onFirebaseUserConnected?: (user: AuthUser) => void;
 }
 
-type ConsoleTab = 'schools' | 'devices' | 'dashboard' | 'timetable' | 'users' | 'notices';
+type ConsoleTab =
+  | 'schools'
+  | 'devices'
+  | 'dashboard'
+  | 'timetable'
+  | 'users'
+  | 'notices'
+  | 'settings';
 
 const DASHBOARD_COPY: Record<
   LanguageCode,
@@ -127,6 +151,7 @@ const DASHBOARD_COPY: Record<
     sidebarDashboard: string;
     sidebarTimetable: string;
     sidebarUsers: string;
+    sidebarSettings: string;
     currentLabel: string;
     ringingNow: string;
     inProgress: string;
@@ -165,6 +190,7 @@ const DASHBOARD_COPY: Record<
     sidebarDashboard: 'Dashboard',
     sidebarTimetable: 'Set Schedule',
     sidebarUsers: 'School Users',
+    sidebarSettings: 'Settings',
     currentLabel: 'Current Activity',
     ringingNow: 'Ringing Now',
     inProgress: 'In Progress',
@@ -202,6 +228,7 @@ const DASHBOARD_COPY: Record<
     sidebarDashboard: 'Dashboard',
     sidebarTimetable: 'Tegura Ingengabihe',
     sidebarUsers: 'Abakoresha b’Ikigo',
+    sidebarSettings: 'Settings',
     currentLabel: 'Igikorwa Kiriho Ubu',
     ringingNow: 'Kirimo Kuvuga Ubu',
     inProgress: 'Kirimo Gukora',
@@ -238,27 +265,6 @@ const DASHBOARD_COPY: Record<
 
 const JS_DAY_TO_WEEKDAY: Weekday[] = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
-function getLocalISODate(date: Date): string {
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(
-    date.getDate()
-  ).padStart(2, '0')}`;
-}
-
-function scheduleStartsOnDate(schedule: BellSchedule, date: Date): boolean {
-  if (schedule.examDate) return schedule.examDate === getLocalISODate(date);
-  return schedule.days.includes(JS_DAY_TO_WEEKDAY[date.getDay()]);
-}
-
-function getExamEndDateISO(schedule: BellSchedule): string {
-  if (!schedule.examDate) return '';
-  const endDate = new Date(`${schedule.examDate}T12:00:00`);
-  if (Number.isNaN(endDate.getTime())) return schedule.examDate;
-  if (isOvernightTimeRange(schedule.time, schedule.endTime)) {
-    endDate.setDate(endDate.getDate() + 1);
-  }
-  return getLocalISODate(endDate);
-}
-
 const PROFILE_LABEL: Record<ScheduleProfile, string> = {
   Studying: 'For Studying',
   Exams: 'Exams',
@@ -279,14 +285,29 @@ function formatDurationSpan(startHHMM: string, endHHMM?: string): string {
   const [sh, sm] = startHHMM.split(':').map(Number);
   const [eh, em] = endHHMM.split(':').map(Number);
   if (Number.isNaN(sh) || Number.isNaN(sm) || Number.isNaN(eh) || Number.isNaN(em)) return '';
-  let diffMin = eh * 60 + em - (sh * 60 + sm);
-  if (diffMin < 0) diffMin += 24 * 60;
-  if (diffMin === 0) return '';
+  const diffMin = eh * 60 + em - (sh * 60 + sm);
+  if (diffMin <= 0) return '';
   const hrs = Math.floor(diffMin / 60);
   const mins = diffMin % 60;
   if (hrs > 0 && mins > 0) return `${hrs}h ${mins}m`;
   if (hrs > 0) return `${hrs}h`;
   return `${mins} min`;
+}
+
+function getExamStartAtMs(schedule: BellSchedule): number | null {
+  return parseLocalDateTimeMs(schedule.examStartDate || schedule.examDate || '', schedule.time);
+}
+
+function getExamEndAtMs(schedule: BellSchedule): number | null {
+  return parseLocalDateTimeMs(
+    schedule.examEndDate || schedule.examDate || '',
+    schedule.endTime || schedule.time
+  );
+}
+
+function formatScheduleDuration(schedule: BellSchedule): string {
+  if (schedule.profile !== 'Exams') return formatDurationSpan(schedule.time, schedule.endTime);
+  return formatElapsedDuration(getExamStartAtMs(schedule), getExamEndAtMs(schedule));
 }
 
 function computeCountdown(now: Date, targetHHMM: string): string {
@@ -500,6 +521,19 @@ export function ConsolePage({
   const [changingPwd, setChangingPwd] = useState(false);
   const [pwdError, setPwdError] = useState<string | null>(null);
 
+  // Settings Tab: Single Enter Password to Enable Buttons Box + Toggleable New Password Form
+  const [keypadLockEnabledInput, setKeypadLockEnabledInput] = useState(false);
+  const [keypadPinInput, setKeypadPinInput] = useState('');
+  const [keypadPinConfirmInput, setKeypadPinConfirmInput] = useState('');
+  const [showKeypadPin, setShowKeypadPin] = useState(false);
+  const [keypadAutoLockSecInput, setKeypadAutoLockSecInput] = useState(45);
+  const [savingKeypadSettings, setSavingKeypadSettings] = useState(false);
+  const [showNewPasswordForm, setShowNewPasswordForm] = useState(false);
+  const [unlockButtonPinInput, setUnlockButtonPinInput] = useState('');
+  const [showUnlockButtonPin, setShowUnlockButtonPin] = useState(false);
+  const [unlockingButtons, setUnlockingButtons] = useState(false);
+  const [lockingButtons, setLockingButtons] = useState(false);
+
   // ESP32 Device Management state
   const [devices, setDevices] = useState<Esp32Device[]>([]);
   const [deviceFilter, setDeviceFilter] = useState<'all' | 'unassigned'>('all');
@@ -517,8 +551,9 @@ export function ConsolePage({
   const [firmwareSchoolId, setFirmwareSchoolId] = useState('');
   const [firmwareRelayPin, setFirmwareRelayPin] = useState(2);
   const [firmwareRelayActiveLow, setFirmwareRelayActiveLow] = useState(true);
-  const [firmwareWifiSsid, setFirmwareWifiSsid] = useState('');
-  const [firmwareWifiPass, setFirmwareWifiPass] = useState('');
+  const [firmwareWifiNetworks, setFirmwareWifiNetworks] = useState<
+    Array<{ ssid: string; pass: string }>
+  >([{ ssid: '', pass: '' }]);
   const [rtdbBridgeStatus, setRtdbBridgeStatus] = useState<{ ready: boolean; status: number } | null>(
     null
   );
@@ -536,12 +571,19 @@ export function ConsolePage({
     online: false,
     lastSeenMs: null,
   });
+  const schoolEsp32LiveRef = useRef<SchoolEsp32LiveStatus>(schoolEsp32Live);
+  schoolEsp32LiveRef.current = schoolEsp32Live;
   const [statusClockMs, setStatusClockMs] = useState<number>(() => getServerSyncedNowMs());
   const [verifyingCommand, setVerifyingCommand] = useState(false);
+  const [cardManualNotice, setCardManualNotice] = useState<{
+    text: string;
+    tone: 'error' | 'info';
+  } | null>(null);
   const [confirmDeleteDeviceId, setConfirmDeleteDeviceId] = useState<string | null>(null);
   const [copiedKeyLabel, setCopiedKeyLabel] = useState<string | null>(null);
   const [exportingPdfSchoolId, setExportingPdfSchoolId] = useState<string | null>(null);
   const [exportingAllSchoolsPdf, setExportingAllSchoolsPdf] = useState(false);
+  const [togglingSchoolLockId, setTogglingSchoolLockId] = useState<string | null>(null);
   const syncedLinkedSchoolsRef = useRef<Set<string>>(new Set());
   const linkedWorkspacesRef = useRef<
     Map<string, { school: SchoolConfig; schedules: BellSchedule[] }>
@@ -554,6 +596,8 @@ export function ConsolePage({
   const schoolConfigRef = useRef<SchoolConfig | null>(schoolConfig);
   const schoolsRef = useRef<SchoolConfig[]>(schools);
   const userRef = useRef<AuthUser | null>(user);
+  const deletingExpiredSchedulesRef = useRef<Set<string>>(new Set());
+  const expiredScheduleDeleteAttemptsRef = useRef<Map<string, number>>(new Map());
 
   schedulesRef.current = schedules;
   schoolConfigRef.current = schoolConfig;
@@ -582,6 +626,20 @@ export function ConsolePage({
   }, [selectedSchoolId]);
 
   useEffect(() => {
+    const hwCfg = schoolConfig?.hardware?.config;
+    setKeypadLockEnabledInput(Boolean(hwCfg?.keypadLockEnabled ?? false));
+    setKeypadAutoLockSecInput(hwCfg?.keypadAutoLockSec ?? 45);
+    setKeypadPinInput('');
+    setKeypadPinConfirmInput('');
+    setUnlockButtonPinInput('');
+    setShowNewPasswordForm(false);
+  }, [
+    schoolConfig?.id,
+    schoolConfig?.hardware?.config?.keypadLockEnabled,
+    schoolConfig?.hardware?.config?.keypadAutoLockSec,
+  ]);
+
+  useEffect(() => {
     let active = true;
     const syncClock = async () => {
       const offset = await fetchNetworkClockOffsetMs();
@@ -607,6 +665,8 @@ export function ConsolePage({
   selectedSchoolIdRef.current = selectedSchoolId;
   const skipNextSelectedSchoolRefreshRef = useRef(false);
   const lastSyncedSnapshotSigRef = useRef<string>('');
+  const handledHwModeRef = useRef<Map<string, string>>(new Map());
+  const pendingWebModeGuardRef = useRef<Map<string, number>>(new Map());
 
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -926,6 +986,23 @@ export function ConsolePage({
           linkedWorkspacesRef.current.set(sid, { school: schoolConfig, schedules });
           return;
         }
+        const cachedEntry = linkedWorkspacesRef.current.get(sid);
+        if (cachedEntry && syncedLinkedSchoolsRef.current.has(sid)) {
+          const cur = findCurrentActiveSchedule(
+            cachedEntry.schedules,
+            cachedEntry.school.activeProfile
+          );
+          const nxtInfo = findNextUpcomingForBridge(
+            cachedEntry.schedules,
+            cachedEntry.school.activeProfile
+          );
+          void syncLiveCurrentActivityToBridge(
+            cachedEntry.school,
+            cur,
+            nxtInfo?.item ?? null,
+            nxtInfo?.dateISO ?? ''
+          );
+        }
         void fetchSchoolWorkspace(sid)
           .then((ws) => {
             if (ws.school) {
@@ -935,8 +1012,16 @@ export function ConsolePage({
               });
               if (!syncedLinkedSchoolsRef.current.has(sid)) {
                 syncedLinkedSchoolsRef.current.add(sid);
-                return syncHardwareScheduleSnapshot(ws.school, ws.schedules);
+                return syncHardwareScheduleSnapshot(ws.school, ws.schedules).then(() => undefined);
               }
+              const cur = findCurrentActiveSchedule(ws.schedules, ws.school.activeProfile);
+              const nxtInfo = findNextUpcomingForBridge(ws.schedules, ws.school.activeProfile);
+              return syncLiveCurrentActivityToBridge(
+                ws.school,
+                cur,
+                nxtInfo?.item ?? null,
+                nxtInfo?.dateISO ?? ''
+              );
             }
             return undefined;
           })
@@ -1039,9 +1124,10 @@ export function ConsolePage({
     };
   }, []);
 
-  // Real-time ESP32 Online/Offline monitoring (Firebase RTDB onValue + 2.5s REST fallback for ~1-3s offline detection)
+  // Real-time ESP32 Online/Offline monitoring + 2-way Button 1 <-> Dashboard Automatic/Manual sync
   useEffect(() => {
-    if (!user || !schoolConfig) {
+    const activeCfg = schoolConfigRef.current;
+    if (!user || !activeCfg) {
       setSchoolEsp32Live({ linked: false, online: false, lastSeenMs: null });
       return;
     }
@@ -1054,16 +1140,110 @@ export function ConsolePage({
           prev.map((d) =>
             d.chipId.toLowerCase() === live.chipId &&
             (d.lastSeenMs ?? 0) < (live.lastSeenMs ?? 0)
-              ? { ...d, lastSeenMs: live.lastSeenMs }
+              ? {
+                  ...d,
+                  lastSeenMs: live.lastSeenMs,
+                  ...(typeof live.hardwareManualMode === 'boolean'
+                    ? { hardwareManualMode: live.hardwareManualMode }
+                    : {}),
+                  ...(live.hwModeActionId !== undefined
+                    ? { hwModeActionId: live.hwModeActionId }
+                    : {}),
+                  ...(live.hwModeChangedAtMs !== undefined
+                    ? { hwModeChangedAtMs: live.hwModeChangedAtMs }
+                    : {}),
+                }
               : d
           )
         );
       }
+
+      const curSchool = schoolConfigRef.current;
+      if (
+        curSchool &&
+        !curSchool.serviceLocked &&
+        live.linked &&
+        typeof live.hardwareManualMode === 'boolean' &&
+        live.hwModeActionId
+      ) {
+        const nextAuto = !live.hardwareManualMode;
+        const hwActId = live.hwModeActionId;
+        const hwTs = live.hwModeChangedAtMs ?? 0;
+        const webTs = curSchool.modeActionAtMs ?? 0;
+        if (curSchool.modeActionId === hwActId) {
+          handledHwModeRef.current.set(curSchool.id, hwActId);
+        }
+        const alreadyHandled =
+          handledHwModeRef.current.get(curSchool.id) === hwActId ||
+          curSchool.modeActionId === hwActId;
+        const webGuardUntil = pendingWebModeGuardRef.current.get(curSchool.id) ?? 0;
+        const withinWebGuard =
+          Date.now() < webGuardUntil && !(hwTs > 0 && webTs > 0 && hwTs > webTs + 1500);
+        const isFresherThanWeb = hwTs === 0 || webTs === 0 || hwTs > webTs;
+
+        if (!alreadyHandled && !withinWebGuard && isFresherThanWeb) {
+          handledHwModeRef.current.set(curSchool.id, hwActId);
+          pendingWebModeGuardRef.current.delete(curSchool.id);
+          const appliedAtMs = hwTs > 0 ? hwTs : Date.now();
+          setSchoolConfig((prev) =>
+            prev && prev.id === curSchool.id
+              ? {
+                  ...prev,
+                  autoRingEnabled: nextAuto,
+                  modeActionId: hwActId,
+                  modeActionAtMs: appliedAtMs,
+                }
+              : prev
+          );
+          setSchools((prev) =>
+            prev.map((s) =>
+              s.id === curSchool.id
+                ? {
+                    ...s,
+                    autoRingEnabled: nextAuto,
+                    modeActionId: hwActId,
+                    modeActionAtMs: appliedAtMs,
+                  }
+                : s
+            )
+          );
+          const cached = linkedWorkspacesRef.current.get(curSchool.id);
+          if (cached) {
+            linkedWorkspacesRef.current.set(curSchool.id, {
+              ...cached,
+              school: {
+                ...cached.school,
+                autoRingEnabled: nextAuto,
+                modeActionId: hwActId,
+                modeActionAtMs: appliedAtMs,
+              },
+            });
+          }
+          if (!nextAuto) {
+            stopAllBells();
+            setIsRingingTitle(null);
+          }
+          void syncAutoRingFromHardwareButton(curSchool, nextAuto, hwActId, appliedAtMs).catch(
+            () => {}
+          );
+          setStatusNotice(
+            language === 'rw'
+              ? nextAuto
+                ? 'Hardware Button 1 yashyize Sisitemu muri AUTOMATIC (Web Dashboard yahujwe).'
+                : 'Hardware Button 1 yashyize Sisitemu muri MANUAL (Web Dashboard yahujwe).'
+              : nextAuto
+              ? 'Hardware Button 1 switched System to AUTOMATIC (Web Dashboard synced).'
+              : 'Hardware Button 1 switched System to MANUAL (Web Dashboard synced).'
+          );
+        }
+      }
     };
 
-    const unsubLive = subscribeSchoolEsp32LiveStatus(schoolConfig, applyLiveStatus);
+    const unsubLive = subscribeSchoolEsp32LiveStatus(activeCfg, applyLiveStatus);
     const pollEspStatus = async () => {
-      const live = await fetchSchoolEsp32LiveStatus(schoolConfig).catch(() => null);
+      const cfg = schoolConfigRef.current;
+      if (!cfg) return;
+      const live = await fetchSchoolEsp32LiveStatus(cfg).catch(() => null);
       if (active && live) {
         applyLiveStatus(live);
       }
@@ -1079,7 +1259,71 @@ export function ConsolePage({
       unsubLive();
       window.clearInterval(timer);
     };
-  }, [user, schoolConfig]);
+  }, [
+    user,
+    schoolConfig?.id,
+    schoolConfig?.schoolName,
+    schoolConfig?.hardware?.connectedChipId,
+    language,
+  ]);
+
+  // Real-time School ON/OFF (Billing / Suspension Lock) subscriptions
+  useEffect(() => {
+    const targetSchoolId = schoolConfig?.id ?? selectedSchoolId ?? user?.schoolId ?? null;
+    if (!user || !targetSchoolId) return;
+    return subscribeSchoolServiceLock(targetSchoolId, (locked) => {
+      setSchoolConfig((prev) =>
+        prev && prev.id === targetSchoolId && Boolean(prev.serviceLocked) !== locked
+          ? { ...prev, serviceLocked: locked }
+          : prev
+      );
+      setSchools((prev) =>
+        prev.map((s) => (s.id === targetSchoolId ? { ...s, serviceLocked: locked } : s))
+      );
+      const cached = linkedWorkspacesRef.current.get(targetSchoolId);
+      if (cached) {
+        linkedWorkspacesRef.current.set(targetSchoolId, {
+          ...cached,
+          school: { ...cached.school, serviceLocked: locked },
+        });
+      }
+      if (locked) {
+        stopAllBells();
+        setIsRingingTitle(null);
+      }
+    });
+  }, [user, schoolConfig?.id, selectedSchoolId]);
+
+  useEffect(() => {
+    if (!user || user.role !== 'company_admin') return;
+    return subscribeAllSchoolsServiceLocks((locksBySchoolId) => {
+      setSchools((prev) =>
+        prev.map((s) => {
+          const info = locksBySchoolId[s.id];
+          if (!info) return s;
+          if (Boolean(s.serviceLocked) === info.locked && s.serviceLockedAtMs === info.atMs) {
+            return s;
+          }
+          return {
+            ...s,
+            serviceLocked: info.locked,
+            serviceLockedAtMs: info.atMs ?? s.serviceLockedAtMs ?? null,
+          };
+        })
+      );
+      setSchoolConfig((prev) => {
+        if (!prev) return prev;
+        const info = locksBySchoolId[prev.id];
+        if (!info) return prev;
+        if (Boolean(prev.serviceLocked) === info.locked) return prev;
+        return {
+          ...prev,
+          serviceLocked: info.locked,
+          serviceLockedAtMs: info.atMs ?? prev.serviceLockedAtMs ?? null,
+        };
+      });
+    });
+  }, [user]);
 
   const verifyRtdbBridge = useCallback(async () => {
     setCheckingBridge(true);
@@ -1110,120 +1354,226 @@ export function ConsolePage({
       if (!activeUser || current.getFullYear() < 2024) return;
 
       const ss = current.getSeconds();
-      if (ss <= 5) {
-        const todayISO = getLocalISODate(current);
-        const previousDate = new Date(current);
-        previousDate.setDate(previousDate.getDate() - 1);
+      const todayWeekday = JS_DAY_TO_WEEKDAY[current.getDay()];
+      const todayISO = `${current.getFullYear()}-${String(current.getMonth() + 1).padStart(2, '0')}-${String(current.getDate()).padStart(2, '0')}`;
 
-        const processSchoolAutoBells = (
-          targetSchool: SchoolConfig,
-          targetSchedules: BellSchedule[],
-          isCurrentlyViewedSchool: boolean
-        ) => {
-          if (!targetSchool.autoRingEnabled) return;
-          const processBell = (bell: BellSchedule) => {
-            const hardwareEnabled = targetSchool.hardware?.config?.enabled ?? true;
-            const deviceKey = targetSchool.hardware?.config?.deviceKey;
-            const overnight = isOvernightTimeRange(bell.time, bell.endTime);
-            const startsToday = scheduleStartsOnDate(bell, current);
-            const endsToday = scheduleStartsOnDate(bell, overnight ? previousDate : current);
-            const startEligible =
-              startsToday &&
-              bell.time === hhmm &&
-              (!bell.endTime || bell.endTime <= bell.time || hhmm < bell.endTime);
+      const scheduleSchoolId =
+        activeSchool?.id ?? selectedSchoolIdRef.current ?? userRef.current?.schoolId ?? null;
+      schedulesRef.current.forEach((item) => {
+        if (item.profile !== 'Exams') return;
+        const endAtMs = getExamEndAtMs(item);
+        if (
+          endAtMs === null ||
+          current.getTime() <= endAtMs + 5_000 ||
+          !scheduleSchoolId ||
+          activeSchool?.serviceLocked
+        ) {
+          return;
+        }
 
-            if (startEligible) {
-              const triggerKey = `${targetSchool.id}-${current.toDateString()}-${bell.id}-start-${hhmm}`;
-              if (!lastAutoTriggeredKeysRef.current.has(triggerKey)) {
-                lastAutoTriggeredKeysRef.current.add(triggerKey);
-                if (isCurrentlyViewedSchool) {
-                  setIsRingingTitle(bell.title);
-                  playSchoolBell(bell.tone, targetSchool.masterVolume, () =>
-                    setIsRingingTitle(null)
-                  );
-                }
-                if (hardwareEnabled) {
-                  dispatchHardwareRingCommand(targetSchool.id, {
-                    title: bell.title,
-                    tone: bell.tone,
-                    durationSec: bell.durationSec,
-                    triggerType: 'Automatic',
-                    deviceKey,
-                    schoolName: targetSchool.schoolName,
-                    commandId: `auto-${targetSchool.id}-${todayISO}-${bell.id}-start-${hhmm}`,
-                  })
-                    .then(() => refreshDevicesRef.current())
-                    .catch(() => {});
-                }
-                createRingLog(targetSchool.id, {
-                  title: bell.title,
-                  zone: bell.zone,
-                  tone: bell.tone,
-                  triggerType: 'Automatic',
-                })
-                  .then((createdLog) => {
-                    if (isCurrentlyViewedSchool) {
-                      setLogs((prev) => [createdLog, ...prev].slice(0, 10));
-                    }
-                  })
-                  .catch(() => {});
-              }
-            } else if (
-              endsToday &&
-              bell.endTime &&
-              bell.endTime === hhmm &&
-              bell.endTime !== bell.time
-            ) {
-              const endTitle = `${bell.title} (End)`;
-              const triggerKey = `${targetSchool.id}-${current.toDateString()}-${bell.id}-end-${hhmm}`;
-              if (!lastAutoTriggeredKeysRef.current.has(triggerKey)) {
-                lastAutoTriggeredKeysRef.current.add(triggerKey);
-                if (isCurrentlyViewedSchool) {
-                  setIsRingingTitle(endTitle);
-                  playSchoolBell(bell.tone, targetSchool.masterVolume, () =>
-                    setIsRingingTitle(null)
-                  );
-                }
-                if (hardwareEnabled) {
-                  dispatchHardwareRingCommand(targetSchool.id, {
-                    title: endTitle,
-                    tone: bell.tone,
-                    durationSec: bell.durationSec,
-                    triggerType: 'Automatic',
-                    deviceKey,
-                    schoolName: targetSchool.schoolName,
-                    commandId: `auto-${targetSchool.id}-${todayISO}-${bell.id}-end-${hhmm}`,
-                  })
-                    .then(() => refreshDevicesRef.current())
-                    .catch(() => {});
-                }
-                createRingLog(targetSchool.id, {
-                  title: endTitle,
-                  zone: bell.zone,
-                  tone: bell.tone,
-                  triggerType: 'Automatic',
-                })
-                  .then((createdLog) => {
-                    if (isCurrentlyViewedSchool) {
-                      setLogs((prev) => [createdLog, ...prev].slice(0, 10));
-                    }
-                  })
-                  .catch(() => {});
-              }
+        const deleteKey = `${scheduleSchoolId}/${item.id}`;
+        const lastAttemptAt = expiredScheduleDeleteAttemptsRef.current.get(deleteKey) ?? 0;
+        if (
+          deletingExpiredSchedulesRef.current.has(deleteKey) ||
+          current.getTime() - lastAttemptAt < 60_000
+        ) {
+          return;
+        }
+        deletingExpiredSchedulesRef.current.add(deleteKey);
+        expiredScheduleDeleteAttemptsRef.current.set(deleteKey, current.getTime());
+        void deleteBellSchedule(scheduleSchoolId, item.id)
+          .then(() => {
+            expiredScheduleDeleteAttemptsRef.current.delete(deleteKey);
+            if (schoolConfigRef.current?.id === scheduleSchoolId) {
+              setSchedules((prev) => prev.filter((schedule) => schedule.id !== item.id));
             }
-          };
-          targetSchedules.filter((item) => item.enabled).forEach(processBell);
-        };
+            setSchools((prev) =>
+              prev.map((school) =>
+                school.id === scheduleSchoolId
+                  ? { ...school, scheduleCount: Math.max(0, (school.scheduleCount ?? 1) - 1) }
+                  : school
+              )
+            );
+          })
+          .catch((error: unknown) => {
+            if (schoolConfigRef.current?.id === scheduleSchoolId) {
+              setErrorBanner(
+                error instanceof Error
+                  ? `Could not auto-delete expired exam "${item.title}": ${error.message}`
+                  : `Could not auto-delete expired exam "${item.title}".`
+              );
+            }
+          })
+          .finally(() => deletingExpiredSchedulesRef.current.delete(deleteKey));
+      });
 
-        if (activeSchool) {
-          processSchoolAutoBells(activeSchool, schedulesRef.current, true);
+      const processSchoolAutoBells = (
+        targetSchool: SchoolConfig,
+        targetSchedules: BellSchedule[],
+        isCurrentlyViewedSchool: boolean
+      ) => {
+        if (!targetSchool.autoRingEnabled || targetSchool.serviceLocked) return;
+        const activeToday = targetSchedules.filter((item) => {
+          if (!item.enabled || item.profile !== targetSchool.activeProfile) return false;
+          if (item.examDate) {
+            const startAtMs = getExamStartAtMs(item);
+            const endAtMs = getExamEndAtMs(item);
+            return (
+              startAtMs !== null &&
+              endAtMs !== null &&
+              current.getTime() >= startAtMs &&
+              current.getTime() <= endAtMs + 5_000
+            );
+          }
+          return item.days.includes(todayWeekday);
+        });
+
+        // Single bell per minute guard: if one activity ends at HH:MM and the next starts at HH:MM (e.g. 12:30),
+        // ring ONLY ONCE (5s total, never 5s + 5s = 10s), preferring the starting activity.
+        if (ss <= 5) {
+          const startBellItem = activeToday.find(
+            (bell) => {
+              if (bell.profile === 'Exams') {
+                const startAtMs = getExamStartAtMs(bell);
+                return (
+                  startAtMs !== null &&
+                  current.getTime() >= startAtMs &&
+                  current.getTime() <= startAtMs + 5_000
+                );
+              }
+              return (
+                bell.time === hhmm &&
+                (!bell.endTime || bell.endTime <= bell.time || hhmm < bell.endTime)
+              );
+            }
+          );
+          const endBellItem = startBellItem
+            ? undefined
+            : activeToday.find(
+                (bell) => {
+                  if (bell.profile === 'Exams') {
+                    const endAtMs = getExamEndAtMs(bell);
+                    return (
+                      endAtMs !== null &&
+                      current.getTime() >= endAtMs &&
+                      current.getTime() <= endAtMs + 5_000
+                    );
+                  }
+                  return Boolean(
+                    bell.endTime && bell.endTime === hhmm && bell.endTime !== bell.time
+                  );
+                }
+              );
+          const chosenBell = startBellItem ?? endBellItem;
+          if (chosenBell) {
+            const minuteTriggerKey = chosenBell.profile === 'Exams'
+              ? `${targetSchool.id}-${chosenBell.id}-${startBellItem ? 'start' : 'end'}-${current.getTime() - (current.getTime() % 60_000)}`
+              : `${targetSchool.id}-${todayISO}-min-${hhmm}`;
+            if (!lastAutoTriggeredKeysRef.current.has(minuteTriggerKey)) {
+              lastAutoTriggeredKeysRef.current.add(minuteTriggerKey);
+              const hardwareEnabled = targetSchool.hardware?.config?.enabled ?? true;
+              const deviceKey = targetSchool.hardware?.config?.deviceKey;
+              const ringTitle = startBellItem ? chosenBell.title : `${chosenBell.title} (End)`;
+              if (isCurrentlyViewedSchool) {
+                setIsRingingTitle(ringTitle);
+                playSchoolBell(chosenBell.tone, targetSchool.masterVolume, () =>
+                  setIsRingingTitle(null)
+                );
+              }
+              if (hardwareEnabled) {
+                dispatchHardwareRingCommand(targetSchool.id, {
+                  title: ringTitle,
+                  tone: chosenBell.tone,
+                  durationSec: chosenBell.durationSec,
+                  triggerType: 'Automatic',
+                  profile: chosenBell.profile,
+                  deviceKey,
+                  schoolName: targetSchool.schoolName,
+                  commandId: `auto-${minuteTriggerKey}`,
+                })
+                  .then(() => refreshDevicesRef.current())
+                  .catch(() => {});
+              }
+              createRingLog(targetSchool.id, {
+                title: ringTitle,
+                zone: chosenBell.zone,
+                tone: chosenBell.tone,
+                triggerType: 'Automatic',
+              })
+                .then((createdLog) => {
+                  if (isCurrentlyViewedSchool) {
+                    setLogs((prev) => [createdLog, ...prev].slice(0, 10));
+                  }
+                })
+                .catch(() => {});
+            }
+          }
         }
-        if (activeUser.role === 'company_admin') {
-          linkedWorkspacesRef.current.forEach((entry, sid) => {
-            if (sid === activeSchool?.id) return;
-            processSchoolAutoBells(entry.school, entry.schedules, false);
-          });
-        }
+
+        activeToday.forEach((bell) => {
+          const hardwareEnabled = targetSchool.hardware?.config?.enabled ?? true;
+          const deviceKey = targetSchool.hardware?.config?.deviceKey;
+
+          if (bell.profile !== 'Exams') return;
+          const startAtMs = getExamStartAtMs(bell);
+          const endAtMs = getExamEndAtMs(bell);
+          if (startAtMs === null || endAtMs === null || endAtMs <= startAtMs) return;
+          const halfwayAtMs = startAtMs + Math.floor((endAtMs - startAtMs) / 2);
+          if (
+            current.getTime() < halfwayAtMs ||
+            current.getTime() > halfwayAtMs + 5_000
+          ) {
+            return;
+          }
+
+          const triggerKey = `${targetSchool.id}-${bell.id}-half-${halfwayAtMs}`;
+          if (lastAutoTriggeredKeysRef.current.has(triggerKey)) return;
+          lastAutoTriggeredKeysRef.current.add(triggerKey);
+          const chkTitle = `${bell.title} (1/2 Time)`;
+          if (isCurrentlyViewedSchool) {
+            setIsRingingTitle(chkTitle);
+            playSchoolBell(bell.tone, targetSchool.masterVolume, () =>
+              setIsRingingTitle(null)
+            );
+          }
+          if (hardwareEnabled) {
+            dispatchHardwareRingCommand(targetSchool.id, {
+              title: chkTitle,
+              tone: bell.tone,
+              durationSec: 1,
+              triggerType: 'Automatic',
+              profile: bell.profile,
+              singlePulse: true,
+              deviceKey,
+              schoolName: targetSchool.schoolName,
+              commandId: `auto-${targetSchool.id}-${bell.id}-half-${halfwayAtMs}`,
+            })
+              .then(() => refreshDevicesRef.current())
+              .catch(() => {});
+          }
+          createRingLog(targetSchool.id, {
+            title: chkTitle,
+            zone: bell.zone,
+            tone: bell.tone,
+            triggerType: 'Automatic',
+          })
+            .then((createdLog) => {
+              if (isCurrentlyViewedSchool) {
+                setLogs((prev) => [createdLog, ...prev].slice(0, 10));
+              }
+            })
+            .catch(() => {});
+        });
+      };
+
+      if (activeSchool) {
+        processSchoolAutoBells(activeSchool, schedulesRef.current, true);
+      }
+      if (activeUser.role === 'company_admin') {
+        linkedWorkspacesRef.current.forEach((entry, sid) => {
+          if (sid === activeSchool?.id) return;
+          processSchoolAutoBells(entry.school, entry.schedules, false);
+        });
       }
     }, 1000);
 
@@ -1232,10 +1582,7 @@ export function ConsolePage({
 
   const activeProfile: ScheduleProfile = schoolConfig?.activeProfile ?? 'Studying';
   const todayWeekday = JS_DAY_TO_WEEKDAY[now.getDay()];
-  const todayISO = getLocalISODate(now);
-  const previousDate = new Date(now);
-  previousDate.setDate(previousDate.getDate() - 1);
-  const previousISO = getLocalISODate(previousDate);
+  const todayISO = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
   const currentHHMM = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
 
   const activeTodaySchedules = useMemo(() => {
@@ -1243,44 +1590,87 @@ export function ConsolePage({
       .filter(
         (s) =>
           s.enabled &&
-          scheduleStartsOnDate(s, now)
+          s.profile === activeProfile &&
+          (s.examDate
+            ? Boolean(
+                (s.examStartDate || s.examDate) &&
+                (s.examEndDate || s.examDate) &&
+                todayISO >= (s.examStartDate || s.examDate!) &&
+                todayISO <= (s.examEndDate || s.examDate!)
+              )
+            : s.days.includes(todayWeekday))
       )
       .sort(
         (a, b) =>
           a.time.localeCompare(b.time) || (a.endTime || '').localeCompare(b.endTime || '')
       );
-  }, [schedules, todayWeekday, todayISO]);
-
-  const overnightFromYesterday = useMemo(
-    () =>
-      schedules.filter(
-        (s) =>
-          s.enabled &&
-          isOvernightTimeRange(s.time, s.endTime) &&
-          scheduleStartsOnDate(s, previousDate)
-      ),
-    [schedules, previousISO]
-  );
+  }, [schedules, activeProfile, todayWeekday, todayISO]);
 
   const currentActivity = useMemo(() => {
-    const ongoingFromYesterday = overnightFromYesterday.filter(
-      (s) => currentHHMM < s.endTime
-    );
-    const matchingToday = activeTodaySchedules.filter((s) => {
-      if (s.time > currentHHMM) return false;
-      if (isOvernightTimeRange(s.time, s.endTime)) return true;
+    const matching = activeTodaySchedules.filter((s) => {
+      if (s.profile === 'Exams') {
+        const startAtMs = getExamStartAtMs(s);
+        const endAtMs = getExamEndAtMs(s);
+        return (
+          startAtMs !== null &&
+          endAtMs !== null &&
+          now.getTime() >= startAtMs &&
+          now.getTime() <= endAtMs
+        );
+      }
       if (s.endTime && s.endTime > s.time) {
-        return currentHHMM < s.endTime;
+        return currentHHMM >= s.time && currentHHMM < s.endTime;
+      }
+      if (s.endTime && s.endTime < s.time) {
+        return currentHHMM >= s.time || currentHHMM < s.endTime;
       }
       return currentHHMM === s.time;
     });
-    const matching = [...ongoingFromYesterday, ...matchingToday];
     return matching.length > 0 ? matching[matching.length - 1] : null;
-  }, [activeTodaySchedules, overnightFromYesterday, currentHHMM]);
+  }, [activeTodaySchedules, currentHHMM, now]);
 
   const nextScheduledBell = useMemo(() => {
-    return activeTodaySchedules.find((s) => s.time > currentHHMM) ?? null;
-  }, [activeTodaySchedules, currentHHMM]);
+    return (
+      activeTodaySchedules.find((s) => {
+        if (s.profile === 'Exams') {
+          const startAtMs = getExamStartAtMs(s);
+          return startAtMs !== null && startAtMs > now.getTime();
+        }
+        return s.time > currentHHMM;
+      }) ??
+      activeTodaySchedules.find(
+        (s) => s.profile === 'Exams' && (getExamEndAtMs(s) ?? 0) > now.getTime()
+      ) ??
+      null
+    );
+  }, [activeTodaySchedules, currentHHMM, now]);
+
+  const nextUpcomingForBridge = useMemo(() => {
+    if (nextScheduledBell) {
+      return { item: nextScheduledBell, dateISO: todayISO };
+    }
+    return findNextUpcomingForBridge(schedules, activeProfile, now);
+  }, [nextScheduledBell, todayISO, schedules, activeProfile, now]);
+
+  const lastLiveActivitySigRef = useRef<string>('');
+  useEffect(() => {
+    if (!user || !schoolConfig) return;
+    const curSig = currentActivity
+      ? `${currentActivity.id}|${currentActivity.title}|${currentActivity.time}|${currentActivity.endTime || ''}`
+      : 'NONE';
+    const nxtSig = nextUpcomingForBridge
+      ? `${nextUpcomingForBridge.item.id}|${nextUpcomingForBridge.item.title}|${nextUpcomingForBridge.item.time}|${nextUpcomingForBridge.dateISO}`
+      : 'NONE';
+    const sig = `${schoolConfig.id}|${schoolConfig.schoolName}|${curSig}|${nxtSig}`;
+    if (lastLiveActivitySigRef.current === sig) return;
+    lastLiveActivitySigRef.current = sig;
+    void syncLiveCurrentActivityToBridge(
+      schoolConfig,
+      currentActivity,
+      nextUpcomingForBridge?.item ?? null,
+      nextUpcomingForBridge?.dateISO ?? ''
+    );
+  }, [user, schoolConfig, currentActivity, nextUpcomingForBridge]);
 
   const latestRingLog = logs[0] ?? null;
   const isAutomaticMode = user ? (schoolConfig?.autoRingEnabled ?? true) : guestAutoMode;
@@ -1296,17 +1686,25 @@ export function ConsolePage({
       Sun: 0,
     };
     schedules.forEach((item) => {
+      if (item.profile !== activeProfile) return;
       WEEKDAYS.forEach((day) => {
         if (item.days.includes(day)) counts[day] += 1;
       });
     });
     return counts;
-  }, [schedules]);
+  }, [schedules, activeProfile]);
 
   const filteredSchedules = useMemo(() => {
     return schedules
       .filter((item) => {
-        if (selectedDay !== 'All' && !item.days.includes(selectedDay)) return false;
+        if (item.profile !== activeProfile) return false;
+        if (
+          selectedDay !== 'All' &&
+          item.profile !== 'Exams' &&
+          !item.days.includes(selectedDay)
+        ) {
+          return false;
+        }
 
         const q = searchQuery.trim().toLowerCase();
         return (
@@ -1314,36 +1712,31 @@ export function ConsolePage({
           item.title.toLowerCase().includes(q) ||
           (item.teacherName?.toLowerCase().includes(q) ?? false) ||
           (item.examDate?.includes(q) ?? false) ||
+          (item.examStartDate?.includes(q) ?? false) ||
+          (item.examEndDate?.includes(q) ?? false) ||
           item.time.includes(q) ||
           item.endTime.includes(q)
         );
       })
-      .sort((a, b) => a.time.localeCompare(b.time) || a.endTime.localeCompare(b.endTime));
-  }, [schedules, selectedDay, searchQuery]);
+      .sort((a, b) => {
+        if (a.profile === 'Exams' && b.profile === 'Exams') {
+          return (getExamStartAtMs(a) ?? 0) - (getExamStartAtMs(b) ?? 0);
+        }
+        return a.time.localeCompare(b.time) || a.endTime.localeCompare(b.endTime);
+      });
+  }, [schedules, activeProfile, selectedDay, searchQuery]);
 
   const dayOverview = useMemo(() => {
     if (filteredSchedules.length === 0) return null;
     const firstStart = filteredSchedules[0].time;
-    const lastSchedule = filteredSchedules.reduce((latest, item) => {
-      const itemEnd = item.endTime || item.time;
-      const latestEnd = latest.endTime || latest.time;
-      const itemEndMinutes =
-        Number(itemEnd.slice(0, 2)) * 60 +
-        Number(itemEnd.slice(3, 5)) +
-        (isOvernightTimeRange(item.time, itemEnd) ? 24 * 60 : 0);
-      const latestEndMinutes =
-        Number(latestEnd.slice(0, 2)) * 60 +
-        Number(latestEnd.slice(3, 5)) +
-        (isOvernightTimeRange(latest.time, latestEnd) ? 24 * 60 : 0);
-      return itemEndMinutes > latestEndMinutes ? item : latest;
-    }, filteredSchedules[0]);
-    const lastEnd = lastSchedule.endTime || lastSchedule.time;
-    const endsNextDay = isOvernightTimeRange(lastSchedule.time, lastEnd);
+    const lastEnd = filteredSchedules.reduce(
+      (maxEnd, item) => (item.endTime && item.endTime > maxEnd ? item.endTime : maxEnd),
+      filteredSchedules[0].endTime || filteredSchedules[0].time
+    );
     const enabledCount = filteredSchedules.filter((s) => s.enabled).length;
     return {
       firstStart,
       lastEnd,
-      endsNextDay,
       totalCount: filteredSchedules.length,
       enabledCount,
     };
@@ -1418,12 +1811,50 @@ export function ConsolePage({
     });
   }, [devices, deviceFilter, deviceSearchQuery]);
 
-  const triggerManualRing = async (title: string, tone: BellTone, zone = 'All Campus') => {
-    if (!user || !activeSchoolId) return;
+  const triggerManualRing = async (
+    title: string,
+    tone: BellTone,
+    zone = 'All Campus',
+    profile?: ScheduleProfile
+  ) => {
+    setCardManualNotice(null);
+    if (!user) {
+      setIsRingingTitle(title);
+      playSchoolBell(tone, 85, () => setIsRingingTitle(null));
+      setCardManualNotice({
+        text:
+          language === 'rw'
+            ? 'Injira muri konti yawe mbere yo kuvuza inzogera ya hardware y’ikigo (iyi ni preview).'
+            : 'Playing browser preview — sign in to ring the physical school bell.',
+        tone: 'info',
+      });
+      return;
+    }
+    if (!activeSchoolId) {
+      const msg =
+        language === 'rw'
+          ? 'Hitamo ikigo mbere yo kuvuza inzogera.'
+          : 'Select a school first before ringing the manual bell.';
+      setErrorBanner(msg);
+      setCardManualNotice({ text: msg, tone: 'error' });
+      return;
+    }
+    if (schoolConfig?.serviceLocked) {
+      const msg =
+        language === 'rw'
+          ? 'LOCKED: Sisitemu y’iki kigo irafunze (OFF). Ishyire kuri ON kugirango yongere gukora.'
+          : 'LOCKED: This school is turned OFF. Turn it back ON before ringing.';
+      setErrorBanner(msg);
+      setCardManualNotice({ text: msg, tone: 'error' });
+      return;
+    }
     if (!isSystemOnline || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
-      setErrorBanner(
-        'System is OFFLINE. Reconnect to the internet before sending bell commands.'
-      );
+      const msg =
+        language === 'rw'
+          ? 'Nta internet ihari (System OFFLINE). Subizaho internet mbere yo kuvuza.'
+          : 'System is OFFLINE. Reconnect to the internet before sending bell commands.';
+      setErrorBanner(msg);
+      setCardManualNotice({ text: msg, tone: 'error' });
       return;
     }
 
@@ -1437,18 +1868,20 @@ export function ConsolePage({
         const verification = await verifyEsp32OnlineBeforeCommand(schoolConfig);
         if (!mountedRef.current) return;
         setStatusClockMs(getServerSyncedNowMs());
-        setSchoolEsp32Live({
+        setSchoolEsp32Live((prev) => ({
+          ...prev,
           linked: verification.linked,
           online: verification.online,
           serialNumber: verification.serialNumber,
           chipId: verification.chipId,
           lastSeenMs: verification.lastSeenMs,
-        });
+        }));
         if (!verification.ready) {
-          setErrorBanner(
+          const msg =
             verification.reason ||
-              'ESP32 is OFFLINE. Power on ESP32 and wait for ESP32: ONLINE before ringing.'
-          );
+            'ESP32 is OFFLINE. Power on ESP32 and wait for ESP32: ONLINE before ringing.';
+          setErrorBanner(msg);
+          setCardManualNotice({ text: msg, tone: 'error' });
           return;
         }
       } finally {
@@ -1459,6 +1892,7 @@ export function ConsolePage({
     }
 
     setErrorBanner(null);
+    setCardManualNotice(null);
     setIsRingingTitle(title);
     playSchoolBell(tone, schoolConfig?.masterVolume ?? 85, () => setIsRingingTitle(null));
     void wakeRealtimeConnection(false);
@@ -1469,6 +1903,7 @@ export function ConsolePage({
         tone,
         durationSec: schoolConfig?.hardware?.config?.defaultDurationSec || 5,
         triggerType: 'Manual',
+        ...(profile ? { profile } : {}),
         deviceKey,
         schoolName: schoolConfig?.schoolName,
       })
@@ -1477,11 +1912,12 @@ export function ConsolePage({
         })
         .catch((err) => {
           if (mountedRef.current) {
-            setErrorBanner(
+            const msg =
               err instanceof Error
                 ? err.message
-                : 'Failed to send manual bell command to ESP32 bridge.'
-            );
+                : 'Failed to send manual bell command to ESP32 bridge.';
+            setErrorBanner(msg);
+            setCardManualNotice({ text: msg, tone: 'error' });
           }
         });
     }
@@ -1624,6 +2060,13 @@ export function ConsolePage({
 
   const handleTestDeviceRing = async (device: Esp32Device) => {
     if (!device.schoolId) return;
+    const linkedSchool = schools.find((s) => s.id === device.schoolId);
+    if (linkedSchool?.serviceLocked) {
+      setErrorBanner(
+        `LOCKED: ${linkedSchool.schoolName} is currently turned OFF. Switch it ON before testing hardware.`
+      );
+      return;
+    }
     setErrorBanner(null);
     const title = `ESP32 Test Ring (${device.serialNumber})`;
     setIsRingingTitle(title);
@@ -1672,6 +2115,9 @@ export function ConsolePage({
     existingId?: string
   ) => {
     if (!user || !activeSchoolId) return;
+    if (schoolConfig?.serviceLocked && !isCompanyAdmin) {
+      throw new Error('LOCKED: System is currently turned OFF by BellCraft Company.');
+    }
     setErrorBanner(null);
     if (existingId) {
       const updated = await updateBellSchedule(activeSchoolId, existingId, payload);
@@ -1784,6 +2230,62 @@ export function ConsolePage({
     }
   };
 
+  const handleToggleSchoolServiceLock = async (targetSchool: SchoolConfig) => {
+    if (!isCompanyAdmin) return;
+    const latestSchool =
+      schoolsRef.current.find((s) => s.id === targetSchool.id) ||
+      (schoolConfig?.id === targetSchool.id ? schoolConfig : targetSchool);
+    const nextLocked = !Boolean(latestSchool.serviceLocked);
+    setErrorBanner(null);
+    setStatusNotice(null);
+    setTogglingSchoolLockId(targetSchool.id);
+
+    setSchools((prev) =>
+      prev.map((s) => (s.id === targetSchool.id ? { ...s, serviceLocked: nextLocked } : s))
+    );
+    if (schoolConfig?.id === targetSchool.id) {
+      setSchoolConfig((prev) => (prev ? { ...prev, serviceLocked: nextLocked } : prev));
+    }
+    if (nextLocked) {
+      stopAllBells();
+      setIsRingingTitle(null);
+    }
+
+    try {
+      await setSchoolServiceLock(latestSchool, nextLocked);
+      const cached = linkedWorkspacesRef.current.get(targetSchool.id);
+      if (cached) {
+        linkedWorkspacesRef.current.set(targetSchool.id, {
+          ...cached,
+          school: { ...cached.school, serviceLocked: nextLocked },
+        });
+      }
+      setStatusNotice(
+        nextLocked
+          ? language === 'rw'
+            ? `"${targetSchool.schoolName}" yashyizwe kuri OFF (LOCKED — Login, Web na ESP32 byahagaritswe).`
+            : `"${targetSchool.schoolName}" switched OFF (LOCKED — Login, Web & ESP32 disabled).`
+          : language === 'rw'
+          ? `"${targetSchool.schoolName}" yashyizwe kuri ON (Irakora neza).`
+          : `"${targetSchool.schoolName}" switched ON (Active).`
+      );
+    } catch (err) {
+      setSchools((prev) =>
+        prev.map((s) =>
+          s.id === targetSchool.id ? { ...s, serviceLocked: !nextLocked } : s
+        )
+      );
+      if (schoolConfig?.id === targetSchool.id) {
+        setSchoolConfig((prev) => (prev ? { ...prev, serviceLocked: !nextLocked } : prev));
+      }
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Unable to update school ON/OFF status.'
+      );
+    } finally {
+      setTogglingSchoolLockId(null);
+    }
+  };
+
   const handleSwitchActiveProfile = async (profile: ScheduleProfile) => {
     if (!user || !activeSchoolId) return;
     setErrorBanner(null);
@@ -1803,29 +2305,136 @@ export function ConsolePage({
   };
 
   const handleSetRingMode = async (enableAuto: boolean) => {
+    setCardManualNotice(null);
     if (!user) {
       setGuestAutoMode(enableAuto);
       return;
     }
-    if (!schoolConfig || schoolConfig.autoRingEnabled === enableAuto) return;
+    if (!schoolConfig) {
+      setErrorBanner(
+        language === 'rw'
+          ? 'Tegereza ikigo kirimo gufunguka cyangwa ugihitemo mbere yo guhindura Mode.'
+          : 'School workspace is still loading. Select a school first before changing mode.'
+      );
+      return;
+    }
+    if (schoolConfig.serviceLocked && !isCompanyAdmin) {
+      setErrorBanner(
+        language === 'rw'
+          ? 'LOCKED: Sisitemu y’iki kigo irafunze (OFF). Ishyire kuri ON mbere yo guhindura Mode.'
+          : 'LOCKED: This school is turned OFF. Switch it ON before changing mode.'
+      );
+      return;
+    }
+    const curLive = schoolEsp32LiveRef.current;
+    const modeMismatchOnHw =
+      curLive.linked &&
+      typeof curLive.hardwareManualMode === 'boolean' &&
+      curLive.hardwareManualMode === enableAuto;
+    if (
+      schoolConfig.autoRingEnabled === enableAuto &&
+      !modeMismatchOnHw &&
+      Boolean(schoolConfig.modeActionId)
+    ) {
+      return;
+    }
     setErrorBanner(null);
     const prevAuto = schoolConfig.autoRingEnabled;
-    setSchoolConfig((prev) => (prev ? { ...prev, autoRingEnabled: enableAuto } : prev));
+    const prevModeActId = schoolConfig.modeActionId;
+    const prevModeActAtMs = schoolConfig.modeActionAtMs ?? null;
+    if (curLive.hwModeActionId) {
+      handledHwModeRef.current.set(schoolConfig.id, curLive.hwModeActionId);
+    }
+    pendingWebModeGuardRef.current.set(schoolConfig.id, Date.now() + 8000);
+    const optimisticTs = getServerSyncedNowMs();
+    const optimisticActId = `web-mode-${optimisticTs}`;
+    setSchoolConfig((prev) =>
+      prev
+        ? {
+            ...prev,
+            autoRingEnabled: enableAuto,
+            modeActionId: optimisticActId,
+            modeActionAtMs: optimisticTs,
+          }
+        : prev
+    );
+    setSchools((prev) =>
+      prev.map((s) =>
+        s.id === schoolConfig.id
+          ? {
+              ...s,
+              autoRingEnabled: enableAuto,
+              modeActionId: optimisticActId,
+              modeActionAtMs: optimisticTs,
+            }
+          : s
+      )
+    );
+    if (!enableAuto && isRingingTitle) {
+      stopAllBells();
+      setIsRingingTitle(null);
+      void stopHardwareRingCommand(
+        schoolConfig.id,
+        schoolConfig.hardware?.config?.deviceKey,
+        schoolConfig.schoolName
+      ).catch(() => {});
+    }
     try {
       const updated = await updateSchoolSettings(schoolConfig.id, {
         autoRingEnabled: enableAuto,
       });
       setSchoolConfig(updated);
       setSchools((prev) =>
-        prev.map((s) => (s.id === schoolConfig.id ? { ...s, autoRingEnabled: enableAuto } : s))
+        prev.map((s) =>
+          s.id === schoolConfig.id
+            ? {
+                ...s,
+                autoRingEnabled: updated.autoRingEnabled,
+                modeActionId: updated.modeActionId,
+                modeActionAtMs: updated.modeActionAtMs ?? null,
+              }
+            : s
+        )
       );
+      const cached = linkedWorkspacesRef.current.get(schoolConfig.id);
+      if (cached) {
+        linkedWorkspacesRef.current.set(schoolConfig.id, {
+          ...cached,
+          school: updated,
+        });
+      }
       setStatusNotice(
-        enableAuto
-          ? 'Automatic bell mode activated.'
-          : 'Manual control mode selected. Scheduled auto-ringing is paused.'
+        language === 'rw'
+          ? enableAuto
+            ? 'Automatic Mode yashyizweho (Dashboard na Hardware ESP32 byahujwe).'
+            : 'Manual Mode yashyizweho (Dashboard na Hardware ESP32 byahujwe — auto-bells zahagaze).'
+          : enableAuto
+          ? 'Automatic mode activated (Dashboard & ESP32 Hardware synced).'
+          : 'Manual mode selected (Dashboard & ESP32 Hardware synced — scheduled auto-bells paused).'
       );
     } catch (err) {
-      setSchoolConfig((prev) => (prev ? { ...prev, autoRingEnabled: prevAuto } : prev));
+      setSchoolConfig((prev) =>
+        prev
+          ? {
+              ...prev,
+              autoRingEnabled: prevAuto,
+              modeActionId: prevModeActId,
+              modeActionAtMs: prevModeActAtMs,
+            }
+          : prev
+      );
+      setSchools((prev) =>
+        prev.map((s) =>
+          s.id === schoolConfig.id
+            ? {
+                ...s,
+                autoRingEnabled: prevAuto,
+                modeActionId: prevModeActId,
+                modeActionAtMs: prevModeActAtMs,
+              }
+            : s
+        )
+      );
       setErrorBanner(err instanceof Error ? err.message : 'Unable to update bell mode.');
     }
   };
@@ -2125,6 +2734,160 @@ export function ConsolePage({
     }
   };
 
+  const handleSaveKeypadSettings = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!schoolConfig) return;
+    setErrorBanner(null);
+    setStatusNotice(null);
+
+    const cleanPin = keypadPinInput.trim();
+    const cleanConfirm = keypadPinConfirmInput.trim();
+
+    if (cleanPin.length > 0) {
+      if (!/^\d{4,8}$/.test(cleanPin)) {
+        setErrorBanner(
+          language === 'rw'
+            ? 'Password ya Keypad igomba kuba imibare 4 kugeza kuri 8 (0-9 gusa).'
+            : 'Hardware Keypad password must be 4 to 8 digits (0-9 only).'
+        );
+        return;
+      }
+      if (cleanPin !== cleanConfirm) {
+        setErrorBanner(
+          language === 'rw'
+            ? 'Imibare wemeje (Confirm Password) ntabwo ihura.'
+            : 'Confirmation password does not match.'
+        );
+        return;
+      }
+    }
+
+    setSavingKeypadSettings(true);
+    try {
+      const updatedHwCfg = await updateSchoolKeypadSecurity(schoolConfig, {
+        keypadLockEnabled: keypadLockEnabledInput,
+        newPin: cleanPin || undefined,
+        keypadAutoLockSec: keypadAutoLockSecInput,
+      });
+      setSchoolConfig((prev) =>
+        prev
+          ? {
+              ...prev,
+              hardware: {
+                config: updatedHwCfg,
+                command: prev.hardware?.command ?? null,
+                status: prev.hardware?.status ?? {
+                  online: false,
+                  lastHeartbeatMs: null,
+                  relayState: 'IDLE',
+                },
+                lastSyncedAtMs: updatedHwCfg.updatedAtMs,
+                connectedChipId: prev.hardware?.connectedChipId,
+                connectedSerial: prev.hardware?.connectedSerial,
+              },
+            }
+          : prev
+      );
+      setSchools((prev) =>
+        prev.map((s) =>
+          s.id === schoolConfig.id
+            ? {
+                ...s,
+                hardware: {
+                  config: updatedHwCfg,
+                  command: s.hardware?.command ?? null,
+                  status: s.hardware?.status ?? {
+                    online: false,
+                    lastHeartbeatMs: null,
+                    relayState: 'IDLE',
+                  },
+                  lastSyncedAtMs: updatedHwCfg.updatedAtMs,
+                  connectedChipId: s.hardware?.connectedChipId,
+                  connectedSerial: s.hardware?.connectedSerial,
+                },
+              }
+            : s
+        )
+      );
+      setKeypadPinInput('');
+      setKeypadPinConfirmInput('');
+      setShowNewPasswordForm(false);
+      setStatusNotice(
+        language === 'rw'
+          ? 'Password ya Hardware yabitswe kandi yoherejwe kuri ESP32 neza.'
+          : 'Hardware password saved and synced to ESP32.'
+      );
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Unable to save hardware keypad settings.'
+      );
+    } finally {
+      setSavingKeypadSettings(false);
+    }
+  };
+
+  const handleEnableButtonsWithPin = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!schoolConfig) return;
+    setErrorBanner(null);
+    setStatusNotice(null);
+
+    const cleanPin = unlockButtonPinInput.trim();
+    if (!/^\d{4,8}$/.test(cleanPin)) {
+      setErrorBanner(
+        language === 'rw'
+          ? 'Andika password y’imibare 4 kugeza kuri 8 kugirango ufungure za button.'
+          : 'Enter your 4 to 8 digit password to enable the hardware buttons.'
+      );
+      return;
+    }
+
+    setUnlockingButtons(true);
+    try {
+      const { unlockUntilMs } = await unlockSchoolHardwareButtons(schoolConfig, cleanPin);
+      const secs = Math.max(1, Math.round((unlockUntilMs - Date.now()) / 1000));
+      setUnlockButtonPinInput('');
+      setSchoolEsp32Live((prev) => ({
+        ...prev,
+        keypadLocked: false,
+      }));
+      setStatusNotice(
+        language === 'rw'
+          ? `Za Button zafunguwe neza! Zirakora mu gihe cy’amasegonda ${secs}.`
+          : `Hardware buttons enabled for ${secs} seconds! Physical Button 1 is now unlocked.`
+      );
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Unable to enable hardware buttons with password.'
+      );
+    } finally {
+      setUnlockingButtons(false);
+    }
+  };
+
+  const handleLockButtonsNow = async () => {
+    if (!schoolConfig) return;
+    setErrorBanner(null);
+    setStatusNotice(null);
+    setLockingButtons(true);
+    try {
+      await lockSchoolHardwareButtons(schoolConfig);
+      setSchoolEsp32Live((prev) => ({
+        ...prev,
+        keypadLocked: true,
+      }));
+      setStatusNotice(
+        language === 'rw'
+          ? 'Za Button za hardware zongeye gufungwa (LOCKED).'
+          : 'Hardware buttons have been locked again.'
+      );
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Unable to lock hardware buttons.');
+    } finally {
+      setLockingButtons(false);
+    }
+  };
+
   const formattedDate = now.toLocaleDateString('en-US', {
     weekday: 'long',
     month: 'short',
@@ -2141,11 +2904,64 @@ export function ConsolePage({
       ? 'School Users'
       : activeTab === 'timetable'
       ? 'Set Schedule'
+      : activeTab === 'settings'
+      ? 'Settings'
       : activeTab === 'notices'
       ? isCompanyAdmin
         ? 'Announcements & Inquiries'
         : 'Announcements & Support'
       : 'Dashboard';
+
+  if (user && !isCompanyAdmin && schoolConfig?.serviceLocked) {
+    return (
+      <div
+        role="alertdialog"
+        aria-modal="true"
+        aria-label="System Locked"
+        className="fixed inset-0 z-[120] bg-[#060B19] text-slate-100 flex items-center justify-center p-6"
+      >
+        <div className="max-w-lg w-full rounded-3xl border-2 border-red-600/80 bg-[#0B1224] p-8 sm:p-10 text-center space-y-6 shadow-2xl">
+          <div className="w-20 h-20 rounded-2xl bg-red-600/20 border-2 border-red-500 text-red-400 flex items-center justify-center mx-auto">
+            <Lock className="w-10 h-10" />
+          </div>
+
+          <div className="space-y-2">
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-red-600 text-white font-mono text-xs font-bold tracking-widest uppercase">
+              <Power className="w-3.5 h-3.5" />
+              <span>OFF · SYSTEM LOCKED</span>
+            </span>
+            <h1 className="font-display text-3xl sm:text-4xl font-extrabold text-white tracking-tight pt-2">
+              LOCKED
+            </h1>
+            <p className="text-sm font-semibold text-red-300">
+              {schoolConfig.schoolName}
+            </p>
+          </div>
+
+          <div className="rounded-xl bg-red-950/50 border border-red-800/80 p-4 text-xs sm:text-sm text-red-100 leading-relaxed space-y-2">
+            <p>
+              {language === 'rw'
+                ? 'Sisitemu y’iki kigo yafunzwe (OFF) na BellCraft Company. Nta gikorwa na kimwe cyemewe (Login, Kuvuza inzogera, Ingengabihe, cyangwa ESP32) kugeza yongeye gushyirwa kuri ON.'
+                : 'This school system has been turned OFF by BellCraft Company due to pending payment or account suspension. All web controls, login, and ESP32 hardware are LOCKED until turned back ON.'}
+            </p>
+            <p className="text-[11px] text-red-300/90">
+              {language === 'rw'
+                ? 'Ishyura cyangwa uvugishe BellCraft Company Admin kugirango bayishyire kuri ON.'
+                : 'Please complete your subscription payment or contact BellCraft Company Admin to restore service.'}
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={onSignOut}
+            className="w-full py-3 px-5 rounded-xl bg-red-600 hover:bg-red-500 text-white font-semibold text-sm transition-colors cursor-pointer"
+          >
+            {language === 'rw' ? 'Sohoka (Sign Out)' : 'Sign Out'}
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div
@@ -2246,6 +3062,41 @@ export function ConsolePage({
               >
                 <CalendarClock className="w-4 h-4 shrink-0" />
                 <span>{dCopy.sidebarTimetable}</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={!activeSchoolId}
+                onClick={() => setActiveTab('settings')}
+                className={`flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer ${
+                  activeTab === 'settings'
+                    ? 'bg-blue-600 text-white'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <span className="flex items-center gap-3">
+                  <Settings className="w-4 h-4 shrink-0" />
+                  <span>{dCopy.sidebarSettings}</span>
+                </span>
+                {activeSchoolId && (
+                  <span
+                    className={`text-[11px] font-semibold px-1.5 py-0.5 rounded ${
+                      activeTab === 'settings'
+                        ? 'bg-white/20 text-white'
+                        : schoolEsp32Live.linked && schoolEsp32Live.hardwareManualMode === true
+                        ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
+                        : schoolConfig?.hardware?.config?.keypadLockEnabled
+                        ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'
+                        : 'text-slate-400 dark:text-slate-500'
+                    }`}
+                  >
+                    {schoolEsp32Live.linked && schoolEsp32Live.hardwareManualMode === true
+                      ? 'Manual'
+                      : schoolConfig?.hardware?.config?.keypadLockEnabled
+                      ? 'PIN On'
+                      : 'Setup'}
+                  </span>
+                )}
               </button>
 
               {isCompanyAdmin && (
@@ -2407,6 +3258,9 @@ export function ConsolePage({
               {activeTab === 'devices' && (
                 <HardDrive className="w-6 h-6 text-blue-600 dark:text-cyan-400 shrink-0" />
               )}
+              {activeTab === 'settings' && (
+                <Settings className="w-6 h-6 text-blue-600 dark:text-cyan-400 shrink-0" />
+              )}
               <span>
                 {activeTab === 'schools'
                   ? 'Company Schools Management'
@@ -2414,6 +3268,10 @@ export function ConsolePage({
                   ? 'Device Management'
                   : activeTab === 'users'
                   ? `School User Accounts (${schoolConfig?.schoolName || 'School'})`
+                  : activeTab === 'settings'
+                  ? language === 'rw'
+                    ? 'Settings — Umutekano wa Hardware Keypad'
+                    : 'Settings — Hardware Keypad & Security'
                   : activeTab === 'notices'
                   ? isCompanyAdmin
                     ? 'Company Announcements & Support Inbox'
@@ -2569,6 +3427,15 @@ export function ConsolePage({
                 <Building2 className="w-4 h-4" />
                 <span>All Schools</span>
               </button>
+            ) : !isCompanyAdmin && activeSchoolId && activeTab !== 'settings' && !isDashboardFullscreen ? (
+              <button
+                type="button"
+                onClick={() => setActiveTab('settings')}
+                className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1224] hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Settings className="w-4 h-4 text-blue-600 dark:text-cyan-400" />
+                <span>{dCopy.sidebarSettings}</span>
+              </button>
             ) : null}
           </div>
         </div>
@@ -2593,6 +3460,90 @@ export function ConsolePage({
             </div>
           </div>
         )}
+
+        {isCompanyAdmin && schoolConfig?.serviceLocked && (
+          <div
+            role="alert"
+            className="mb-6 p-4 rounded-xl bg-red-50 dark:bg-red-950/60 border-2 border-red-300 dark:border-red-700 text-sm text-red-950 dark:text-red-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          >
+            <div className="flex items-start gap-3">
+              <Lock className="w-5 h-5 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+              <div>
+                <p className="font-bold">
+                  {language === 'rw'
+                    ? `LOCKED (OFF): "${schoolConfig.schoolName}" irafunze`
+                    : `SYSTEM LOCKED (OFF): ${schoolConfig.schoolName}`}
+                </p>
+                <p className="text-xs opacity-90 mt-0.5">
+                  {language === 'rw'
+                    ? 'Iki kigo kiri kuri OFF — Login y’ikigo, kuvuza inzogera kuri Web, na ESP32 byose birafunze kugeza ubishyize kuri ON.'
+                    : 'School login, web bell triggers, and ESP32 hardware are all LOCKED until you switch this school back ON.'}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={togglingSchoolLockId === schoolConfig.id}
+              onClick={() => void handleToggleSchoolServiceLock(schoolConfig)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-xs font-semibold shrink-0 cursor-pointer"
+            >
+              <Power className="w-3.5 h-3.5" />
+              <span>
+                {togglingSchoolLockId === schoolConfig.id
+                  ? 'Updating...'
+                  : language === 'rw'
+                  ? 'Shyira kuri ON'
+                  : 'Turn ON'}
+              </span>
+            </button>
+          </div>
+        )}
+
+        {user &&
+          activeSchoolId &&
+          !schoolConfig?.serviceLocked &&
+          schoolEsp32Live.linked &&
+          schoolEsp32Live.hardwareManualMode === true &&
+          isAutomaticMode && (
+            <div
+              role="alert"
+              className="mb-6 p-4 rounded-xl bg-amber-50 dark:bg-amber-950/45 border border-amber-300 dark:border-amber-700 text-sm text-amber-950 dark:text-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+            >
+              <div className="flex items-start gap-3">
+                <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-semibold">
+                    {language === 'rw'
+                      ? 'Menya neza: Hardware ESP32 iracyari muri MANUAL!'
+                      : 'Notice: Physical ESP32 Hardware is still in MANUAL Mode'}
+                  </p>
+                  <p className="text-xs opacity-90 mt-0.5">
+                    {language === 'rw'
+                      ? 'Hardware ntabwo irahuza na Automatic yo kuri Dashboard (cyangwa iri offline). Kanda hano wohereze Automatic kuri byombi.'
+                      : 'The ESP32 has not switched to Automatic yet. Click to sync both Dashboard and ESP32 to Automatic.'}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void handleSetRingMode(true)}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold shrink-0 cursor-pointer"
+                >
+                  {language === 'rw' ? 'Subiza Byombi Automatic' : 'Switch Both to Automatic'}
+                </button>
+                {activeTab !== 'settings' && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('settings')}
+                    className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold shrink-0 cursor-pointer"
+                  >
+                    {language === 'rw' ? 'Reba Settings' : 'Security Settings'}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
 
         {isCompanyAdmin && auth.currentUser && !auth.currentUser.emailVerified && (
           <div
@@ -2807,12 +3758,15 @@ export function ConsolePage({
                   const isEditingMeta = editingSchoolMetaId === school.id;
                   const userCount = school.userCount ?? 0;
                   const scheduleCount = school.scheduleCount ?? 0;
+                  const isSchoolLocked = Boolean(school.serviceLocked);
 
                   return (
                     <article
                       key={school.id}
                       className={`bg-white dark:bg-[#0B1224] border rounded-2xl p-5 sm:p-6 flex flex-col justify-between transition-colors ${
-                        isSelected
+                        isSchoolLocked
+                          ? 'border-red-400 dark:border-red-600/80'
+                          : isSelected
                           ? 'border-blue-500 dark:border-cyan-500/70'
                           : 'border-slate-200 dark:border-slate-800'
                       }`}
@@ -2854,14 +3808,21 @@ export function ConsolePage({
                         ) : (
                           <div className="flex items-start justify-between gap-3 mb-4">
                             <div className="min-w-0">
-                              <div className="flex items-center gap-2">
+                              <div className="flex items-center gap-2 flex-wrap">
                                 <h3 className="font-display text-lg font-bold text-slate-900 dark:text-white truncate">
                                   {school.schoolName}
                                 </h3>
-                                {isSelected && (
-                                  <span className="text-[11px] font-semibold text-blue-600 dark:text-cyan-400 shrink-0">
-                                    · Active
+                                {isSchoolLocked ? (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-red-100 dark:bg-red-950/80 border border-red-300 dark:border-red-700 text-[10px] font-bold text-red-700 dark:text-red-300 uppercase shrink-0">
+                                    <Lock className="w-2.5 h-2.5" />
+                                    <span>LOCKED</span>
                                   </span>
+                                ) : (
+                                  isSelected && (
+                                    <span className="text-[11px] font-semibold text-blue-600 dark:text-cyan-400 shrink-0">
+                                      · Active
+                                    </span>
+                                  )
                                 )}
                               </div>
                               <p className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
@@ -2886,7 +3847,7 @@ export function ConsolePage({
 
                         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 py-3.5 px-3.5 rounded-xl bg-slate-50 dark:bg-[#060B19] border border-slate-100 dark:border-slate-800/80 text-xs mb-5">
                           <div>
-                            <p className="text-slate-400 dark:text-slate-500">New schedule type</p>
+                            <p className="text-slate-400 dark:text-slate-500">Profile</p>
                             <p className="font-semibold text-slate-800 dark:text-slate-200 mt-0.5">
                               {PROFILE_LABEL[school.activeProfile]}
                             </p>
@@ -2961,6 +3922,44 @@ export function ConsolePage({
                           >
                             <Download className="w-3.5 h-3.5 text-blue-600 dark:text-cyan-400" />
                             <span>{exportingPdfSchoolId === school.id ? 'PDF...' : 'PDF'}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={!isSchoolLocked}
+                            aria-label={`${school.schoolName} service ${isSchoolLocked ? 'OFF' : 'ON'}`}
+                            disabled={togglingSchoolLockId === school.id}
+                            onClick={() => void handleToggleSchoolServiceLock(school)}
+                            title={
+                              isSchoolLocked
+                                ? 'Currently OFF (LOCKED) — Click to switch ON'
+                                : 'Currently ON (Active) — Click to switch OFF & LOCK'
+                            }
+                            className={`inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-xs font-bold transition-colors cursor-pointer disabled:opacity-60 ${
+                              isSchoolLocked
+                                ? 'border-red-300 dark:border-red-700 bg-red-50 dark:bg-red-950/70 text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/60'
+                                : 'border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50'
+                            }`}
+                          >
+                            <span
+                              className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+                                isSchoolLocked ? 'bg-red-600' : 'bg-emerald-500'
+                              }`}
+                            >
+                              <span
+                                className={`inline-block h-3 w-3 transform rounded-full bg-white transition-transform ${
+                                  isSchoolLocked ? 'translate-x-0.5' : 'translate-x-3.5'
+                                }`}
+                              />
+                            </span>
+                            <span>
+                              {togglingSchoolLockId === school.id
+                                ? '...'
+                                : isSchoolLocked
+                                ? 'OFF'
+                                : 'ON'}
+                            </span>
                           </button>
                         </div>
 
@@ -3402,7 +4401,7 @@ export function ConsolePage({
                   </p>
                   <p className="text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-0.5">
                     <span>
-                      New schedule type:{' '}
+                      Profile:{' '}
                       <strong className="text-slate-800 dark:text-slate-200">
                         {PROFILE_LABEL[activeProfile]}
                       </strong>
@@ -3534,18 +4533,12 @@ export function ConsolePage({
                           </p>
                           <p className="font-mono text-3xl xl:text-4xl font-extrabold text-slate-900 dark:text-white tabular-nums tracking-tight leading-none mt-1.5">
                             {currentActivity.endTime || currentActivity.time}
-                            {isOvernightTimeRange(
-                              currentActivity.time,
-                              currentActivity.endTime
-                            )
-                              ? ' (+1 day)'
-                              : ''}
                           </p>
                         </div>
                       </div>
                       <p className="text-xs text-slate-500 dark:text-slate-400 mt-2.5 truncate">
                         {currentActivity.profile === 'Exams'
-                          ? `${currentActivity.examDate ? `${currentActivity.examDate} · ` : ''}Teacher: ${currentActivity.teacherName || '—'}`
+                          ? `${currentActivity.examStartDate || currentActivity.examDate} ${currentActivity.time} → ${currentActivity.examEndDate || currentActivity.examDate} ${currentActivity.endTime || currentActivity.time} · Teacher: ${currentActivity.teacherName || '—'}`
                           : `${PROFILE_LABEL[currentActivity.profile]} · ${currentActivity.days.join(', ')}`}
                       </p>
                     </div>
@@ -3558,7 +4551,8 @@ export function ConsolePage({
                         {dCopy.noCurrentActivityAt}{' '}
                         <span className="font-mono font-semibold text-slate-700 dark:text-slate-300 tabular-nums">
                           {currentHHMM}
-                        </span>
+                        </span>{' '}
+                        ({PROFILE_LABEL[activeProfile]})
                       </p>
                       {isRingingTitle && (
                         <p className="text-xs font-semibold text-blue-600 dark:text-cyan-400 mt-2 font-mono tabular-nums">
@@ -3581,12 +4575,13 @@ export function ConsolePage({
                         {new Date(latestRingLog.triggeredAtMs).toLocaleTimeString([], {
                           hour: '2-digit',
                           minute: '2-digit',
+                          hour12: false,
                         })}
                         )
                       </span>
                     </>
                   ) : (
-                    <span>All Schedules · {currentHHMM}</span>
+                    <span>{PROFILE_LABEL[activeProfile]} Schedule · {currentHHMM}</span>
                   )}
                 </div>
               </div>
@@ -3637,18 +4632,12 @@ export function ConsolePage({
                           </p>
                           <p className="font-mono text-3xl xl:text-4xl font-extrabold text-slate-900 dark:text-white tabular-nums tracking-tight leading-none mt-1.5">
                             {nextScheduledBell.endTime || nextScheduledBell.time}
-                            {isOvernightTimeRange(
-                              nextScheduledBell.time,
-                              nextScheduledBell.endTime
-                            )
-                              ? ' (+1 day)'
-                              : ''}
                           </p>
                         </div>
                       </div>
                       <p className="text-xs text-slate-500 dark:text-slate-400 mt-2.5 truncate">
                         {nextScheduledBell.profile === 'Exams'
-                          ? `${nextScheduledBell.examDate ? `${nextScheduledBell.examDate} · ` : ''}Teacher: ${nextScheduledBell.teacherName || '—'}`
+                          ? `${nextScheduledBell.examStartDate || nextScheduledBell.examDate} ${nextScheduledBell.time} → ${nextScheduledBell.examEndDate || nextScheduledBell.examDate} ${nextScheduledBell.endTime || nextScheduledBell.time} · Teacher: ${nextScheduledBell.teacherName || '—'}`
                           : `${PROFILE_LABEL[nextScheduledBell.profile]} · ${nextScheduledBell.days.join(', ')}`}
                       </p>
                     </div>
@@ -3661,7 +4650,8 @@ export function ConsolePage({
                         {dCopy.noNextActivityAt}{' '}
                         <span className="font-mono font-semibold text-slate-700 dark:text-slate-300 tabular-nums">
                           {currentHHMM}
-                        </span>
+                        </span>{' '}
+                        ({PROFILE_LABEL[activeProfile]})
                       </p>
                     </div>
                   )}
@@ -3701,11 +4691,11 @@ export function ConsolePage({
                   </div>
                 </div>
 
-                {/* Center Big Round Power / Bell Button (Locked when Automatic mode is active) */}
+                {/* Center Big Round Power / Bell Button */}
                 <div className="my-5 flex items-center justify-center">
                   <button
                     type="button"
-                    disabled={(isAutomaticMode && !isRingingTitle) || verifyingCommand}
+                    disabled={verifyingCommand}
                     aria-label={
                       verifyingCommand
                         ? 'Checking ESP32 status...'
@@ -3722,8 +4712,16 @@ export function ConsolePage({
                     }
                     onClick={() => {
                       if (isRingingTitle) {
+                        setCardManualNotice(null);
                         handleStopRinging();
-                      } else if (!isAutomaticMode && !verifyingCommand) {
+                      } else if (isAutomaticMode) {
+                        const hint =
+                          language === 'rw'
+                            ? 'Sisitemu iri muri AUTOMATIC. Kanda "Manual" hejuru cyangwa hano hasi ubone kuvuza n’intoki.'
+                            : 'System is in AUTOMATIC mode. Switch to Manual above or below to ring manually.';
+                        setCardManualNotice({ text: hint, tone: 'info' });
+                        setStatusNotice(hint);
+                      } else if (!verifyingCommand) {
                         void triggerManualRing('Manual School Bell', 'brass-bell');
                       }
                     }}
@@ -3733,8 +4731,10 @@ export function ConsolePage({
                         : verifyingCommand
                         ? 'bg-amber-500/80 shadow-[0_0_35px_rgba(245,158,11,0.45)] animate-pulse cursor-wait'
                         : isAutomaticMode
-                        ? 'bg-[#FF453A]/25 border border-[#FF453A]/35 opacity-50 cursor-not-allowed'
-                        : (schoolConfig?.hardware?.config?.enabled ?? true) && !activeEsp32Status.online
+                        ? 'bg-[#FF453A]/25 border border-[#FF453A]/45 opacity-70 hover:opacity-90 cursor-pointer'
+                        : (schoolConfig?.hardware?.config?.enabled ?? true) &&
+                          user &&
+                          !activeEsp32Status.online
                         ? 'bg-amber-500/35 border border-amber-400/50 hover:bg-amber-500/50 cursor-pointer'
                         : 'bg-[#FF453A] hover:bg-[#FF584F] shadow-[0_0_45px_rgba(255,69,58,0.48)] hover:scale-105 active:scale-95 cursor-pointer'
                     }`}
@@ -3744,7 +4744,7 @@ export function ConsolePage({
                     ) : (
                       <Power
                         className={`w-10 h-10 stroke-[2.4] ${
-                          isAutomaticMode ? 'text-slate-300/70' : 'text-slate-950'
+                          isAutomaticMode ? 'text-slate-200/85' : 'text-slate-950'
                         }`}
                       />
                     )}
@@ -3755,22 +4755,32 @@ export function ConsolePage({
                   <div>
                     <button
                       type="button"
-                      disabled={(isAutomaticMode && !isRingingTitle) || verifyingCommand}
+                      disabled={verifyingCommand}
                       onClick={() => {
                         if (isRingingTitle) {
+                          setCardManualNotice(null);
                           handleStopRinging();
-                        } else if (!isAutomaticMode && !verifyingCommand) {
+                        } else if (isAutomaticMode) {
+                          const hint =
+                            language === 'rw'
+                              ? 'Sisitemu iri muri AUTOMATIC. Kanda "Manual" hejuru cyangwa hano hasi ubone kuvuza n’intoki.'
+                              : 'System is in AUTOMATIC mode. Switch to Manual above or below to ring manually.';
+                          setCardManualNotice({ text: hint, tone: 'info' });
+                          setStatusNotice(hint);
+                        } else if (!verifyingCommand) {
                           void triggerManualRing('Manual School Bell', 'brass-bell');
                         }
                       }}
-                      className={`font-display text-base font-extrabold tracking-widest transition-colors ${
+                      className={`font-display text-base font-extrabold tracking-widest transition-colors cursor-pointer ${
                         isAutomaticMode && !isRingingTitle
-                          ? 'text-slate-500 cursor-not-allowed'
+                          ? 'text-slate-400 hover:text-white'
                           : verifyingCommand
                           ? 'text-amber-400 cursor-wait'
-                          : (schoolConfig?.hardware?.config?.enabled ?? true) && !activeEsp32Status.online
-                          ? 'text-amber-400 hover:text-amber-300 cursor-pointer'
-                          : 'text-[#22C55E] hover:text-emerald-300 cursor-pointer'
+                          : (schoolConfig?.hardware?.config?.enabled ?? true) &&
+                            user &&
+                            !activeEsp32Status.online
+                          ? 'text-amber-400 hover:text-amber-300'
+                          : 'text-[#22C55E] hover:text-emerald-300'
                       }`}
                     >
                       {verifyingCommand
@@ -3782,6 +4792,7 @@ export function ConsolePage({
                     <p
                       className={`text-[11px] font-medium mt-1 ${
                         !isAutomaticMode &&
+                        user &&
                         (!isSystemOnline ||
                           ((schoolConfig?.hardware?.config?.enabled ?? true) &&
                             !activeEsp32Status.online))
@@ -3793,13 +4804,34 @@ export function ConsolePage({
                         ? dCopy.manualLockedHint
                         : !isSystemOnline
                         ? 'System OFFLINE — Check internet connection'
-                        : (schoolConfig?.hardware?.config?.enabled ?? true) &&
+                        : user &&
+                          (schoolConfig?.hardware?.config?.enabled ?? true) &&
                           !activeEsp32Status.online
                         ? activeEsp32Status.linked
                           ? 'ESP32 OFFLINE — Power on ESP32 before ringing'
                           : 'No ESP32 linked/online — Connect ESP32 first'
                         : dCopy.modeManualSelected}
                     </p>
+                    {cardManualNotice && (
+                      <div
+                        className={`mt-2.5 px-3 py-2 rounded-lg border text-[11px] font-medium text-left flex flex-col gap-2 ${
+                          cardManualNotice.tone === 'error'
+                            ? 'bg-red-950/60 border-red-500/40 text-red-200'
+                            : 'bg-amber-950/50 border-amber-500/40 text-amber-200'
+                        }`}
+                      >
+                        <span>{cardManualNotice.text}</span>
+                        {isAutomaticMode && (
+                          <button
+                            type="button"
+                            onClick={() => void handleSetRingMode(false)}
+                            className="self-start px-2.5 py-1 rounded-md bg-[#FF453A] hover:bg-[#FF584F] text-white text-[11px] font-semibold cursor-pointer"
+                          >
+                            {language === 'rw' ? 'Hindura ujye muri Manual' : 'Switch to Manual'}
+                          </button>
+                        )}
+                      </div>
+                    )}
                     {user && activeSchoolId && activeSchoolLinkedDevices.length > 0 && (
                       <div className="mt-2">
                         {isCompanyAdmin ? (
@@ -4074,6 +5106,30 @@ export function ConsolePage({
                                   ESP Clock: {device.espClockStamp}
                                 </p>
                               )}
+                              {(device.hardwareManualMode !== null &&
+                                device.hardwareManualMode !== undefined) ||
+                              (device.keypadLocked !== null && device.keypadLocked !== undefined) ? (
+                                <p className="font-mono text-[11px] mt-0.5 tabular-nums flex flex-wrap items-center gap-2">
+                                  {device.hardwareManualMode === true ? (
+                                    <span className="text-amber-600 dark:text-amber-400 font-semibold">
+                                      HW Mode: MANUAL
+                                    </span>
+                                  ) : device.hardwareManualMode === false ? (
+                                    <span className="text-slate-500 dark:text-slate-400">
+                                      HW Mode: AUTO
+                                    </span>
+                                  ) : null}
+                                  {device.keypadLocked === true ? (
+                                    <span className="text-emerald-600 dark:text-emerald-400">
+                                      · Keypad Locked
+                                    </span>
+                                  ) : device.keypadLocked === false ? (
+                                    <span className="text-blue-600 dark:text-cyan-400">
+                                      · Keypad Unlocked
+                                    </span>
+                                  ) : null}
+                                </p>
+                              ) : null}
                             </>
                           ) : (
                             <span className="mt-1 inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-100/80 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 text-xs font-semibold text-amber-800 dark:text-amber-300">
@@ -4272,7 +5328,7 @@ export function ConsolePage({
                                   {item.tag || 'Notice'}
                                 </span>
                                 <span className="font-mono text-[11px] text-slate-400">
-                                  {new Date(item.createdAtMs).toLocaleString()}
+                                  {new Date(item.createdAtMs).toLocaleString('en-GB', { hour12: false })}
                                 </span>
                               </div>
                               <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white mt-0.5">
@@ -4352,7 +5408,7 @@ export function ConsolePage({
                               {inq.message}
                             </p>
                             <p className="font-mono text-[11px] text-slate-400 dark:text-slate-500">
-                              {new Date(inq.createdAtMs).toLocaleString()}
+                              {new Date(inq.createdAtMs).toLocaleString('en-GB', { hour12: false })}
                             </p>
                           </div>
                           <button
@@ -4414,7 +5470,7 @@ export function ConsolePage({
                               {item.tag || 'School Notice'}
                             </span>
                             <span className="font-mono text-[11px] text-slate-400">
-                              {new Date(item.createdAtMs).toLocaleString()}
+                              {new Date(item.createdAtMs).toLocaleString('en-GB', { hour12: false })}
                             </span>
                           </div>
                           <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white mt-0.5">
@@ -4524,7 +5580,7 @@ export function ConsolePage({
             <div className="p-4 sm:p-5 border-b border-slate-200 dark:border-slate-800 flex flex-col xl:flex-row xl:items-center justify-between gap-4">
               <div className="flex flex-wrap items-center gap-3">
                 <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                  New Schedule Type:
+                  Active Mode:
                 </span>
                 <div className="inline-flex items-center gap-1 p-1 bg-slate-100 dark:bg-[#060B19] rounded-lg">
                   {(['Studying', 'Exams'] as ScheduleProfile[]).map((prof) => (
@@ -4542,9 +5598,6 @@ export function ConsolePage({
                     </button>
                   ))}
                 </div>
-                <span className="text-xs text-slate-500 dark:text-slate-400">
-                  Both types run at their scheduled times.
-                </span>
                 {(() => {
                   const linkedEsp = devices.find(
                     (d) =>
@@ -4762,7 +5815,7 @@ export function ConsolePage({
                 <div className="flex items-center gap-2">
                   <span className="font-display font-bold text-slate-900 dark:text-white text-sm">
                     {selectedDay === 'All'
-                      ? 'All Scheduled Activities'
+                      ? `All Days · ${PROFILE_LABEL[activeProfile]}`
                       : `${WEEKDAY_FULL_LABELS[selectedDay]} Full Day Arrangement`}
                   </span>
                   {selectedDay !== 'All' && selectedDay === todayWeekday && (
@@ -4778,7 +5831,6 @@ export function ConsolePage({
                       Day Span:{' '}
                       <strong className="font-mono tabular-nums text-slate-900 dark:text-white">
                         {dayOverview.firstStart} – {dayOverview.lastEnd}
-                        {dayOverview.endsNextDay ? ' (+1 day)' : ''}
                       </strong>
                     </span>
                     <span className="text-slate-400" aria-hidden="true">
@@ -4794,7 +5846,7 @@ export function ConsolePage({
                 ) : (
                   <span className="text-slate-500 dark:text-slate-400">
                     No slots scheduled for{' '}
-                    {selectedDay === 'All' ? 'this timetable' : WEEKDAY_FULL_LABELS[selectedDay]}
+                    {selectedDay === 'All' ? 'this mode' : WEEKDAY_FULL_LABELS[selectedDay]}
                   </span>
                 )}
               </div>
@@ -4858,15 +5910,12 @@ export function ConsolePage({
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70 text-sm">
                     {filteredSchedules.map((item, idx) => {
-                      const durationLabel = formatDurationSpan(item.time, item.endTime);
-                      const overnight = isOvernightTimeRange(item.time, item.endTime);
-                      const examEndDate = getExamEndDateISO(item);
+                      const durationLabel = formatScheduleDuration(item);
+                      const examEndAtMs = item.profile === 'Exams' ? getExamEndAtMs(item) : null;
                       const isExpiredExam =
                         item.profile === 'Exams' &&
-                        Boolean(item.examDate) &&
-                        (examEndDate < todayISO ||
-                          (examEndDate === todayISO &&
-                            (item.endTime || item.time) <= currentHHMM));
+                        examEndAtMs !== null &&
+                        now.getTime() > examEndAtMs;
                       return (
                         <tr
                           key={item.id}
@@ -4879,8 +5928,9 @@ export function ConsolePage({
                           </td>
                           <td className="py-3.5 px-4 whitespace-nowrap">
                             <p className="font-mono text-base font-bold text-slate-900 dark:text-white tabular-nums">
-                              {item.time} – {item.endTime || item.time}
-                              {overnight ? ' (+1 day)' : ''}
+                              {item.profile === 'Exams'
+                                ? `${item.examStartDate || item.examDate} ${item.time} – ${item.examEndDate || item.examDate} ${item.endTime || item.time}`
+                                : `${item.time} – ${item.endTime || item.time}`}
                             </p>
                             {durationLabel && (
                               <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
@@ -4890,22 +5940,16 @@ export function ConsolePage({
                           </td>
                           <td className="py-3.5 px-4">
                             <p className="font-medium text-slate-900 dark:text-white">{item.title}</p>
-                            <span
-                              className={`mt-1 inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
-                                item.profile === 'Exams'
-                                  ? 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-300'
-                                  : 'border-blue-200 bg-blue-50 text-blue-800 dark:border-blue-800/70 dark:bg-blue-950/40 dark:text-blue-300'
-                              }`}
-                            >
+                            <p className="text-xs text-slate-500 dark:text-slate-400">
                               {PROFILE_LABEL[item.profile]}
-                            </span>
+                            </p>
                           </td>
                           <td className="py-3.5 px-4 text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap">
                             {item.profile === 'Exams' ? (
                               <div>
                                 {item.examDate && (
                                   <p className="font-mono font-semibold text-slate-800 dark:text-slate-200 tabular-nums">
-                                    {item.examDate} ({item.days.join(', ')})
+                                    Continuous interval
                                   </p>
                                 )}
                                 <p className="text-slate-600 dark:text-slate-300">
@@ -4952,7 +5996,7 @@ export function ConsolePage({
                                 type="button"
                                 title="Ring this bell now"
                                 onClick={() =>
-                                  triggerManualRing(item.title, item.tone, item.zone)
+                                  triggerManualRing(item.title, item.tone, item.zone, item.profile)
                                 }
                                 className="p-2 rounded-lg text-blue-600 dark:text-cyan-400 hover:bg-blue-50 dark:hover:bg-blue-950/60 cursor-pointer"
                               >
@@ -4997,6 +6041,467 @@ export function ConsolePage({
               </div>
             )}
           </section>
+        )}
+
+        {/* TAB: SETTINGS — SINGLE ENTER PASSWORD TO ENABLE BUTTONS BOX WITH NEW PASSWORD BUTTON */}
+        {user && activeTab === 'settings' && (
+          <div className="space-y-6 max-w-3xl">
+            {!schoolConfig ? (
+              <section className="bg-white dark:bg-[#0B1224] border border-slate-200 dark:border-slate-800 rounded-2xl p-6">
+                <p className="text-sm text-slate-600 dark:text-slate-300">
+                  {loading
+                    ? 'Loading school settings...'
+                    : 'Select a school first to manage hardware password settings.'}
+                </p>
+              </section>
+            ) : (
+              <>
+                <section className="bg-white dark:bg-[#0B1224] border border-slate-200 dark:border-slate-800 rounded-2xl p-5 sm:p-6">
+                  <div className="flex flex-wrap items-start justify-between gap-3 mb-5 pb-4 border-b border-slate-100 dark:border-slate-800">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <ShieldCheck className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                        <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+                          {language === 'rw'
+                            ? 'Fungura za Button na Password'
+                            : 'Enter Password to Enable Buttons'}
+                        </h2>
+                      </div>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                        {language === 'rw'
+                          ? 'Andika password hano kugirango wemere ko Button zo kuri hardware zikora, cyangwa ukande New Password ushyireho inshya.'
+                          : 'Enter your saved password below to enable the hardware buttons, or click New Password to set or change it.'}
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <span
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs font-semibold ${
+                          schoolEsp32Live.keypadLocked === true
+                            ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300'
+                            : 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                        }`}
+                      >
+                        {schoolEsp32Live.keypadLocked === true ? (
+                          <Lock className="w-3.5 h-3.5" />
+                        ) : (
+                          <Unlock className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {schoolEsp32Live.keypadLocked === true
+                            ? 'Buttons Locked'
+                            : schoolEsp32Live.keypadLocked === false
+                            ? 'Buttons Enabled'
+                            : schoolConfig.hardware?.config?.keypadLockEnabled
+                            ? 'Buttons Locked'
+                            : 'Buttons Enabled'}
+                        </span>
+                      </span>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowNewPasswordForm((prev) => {
+                            const next = !prev;
+                            if (next && !schoolConfig.hardware?.config?.keypadPinHash) {
+                              setKeypadLockEnabledInput(true);
+                            }
+                            return next;
+                          });
+                        }}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer ${
+                          showNewPasswordForm
+                            ? 'bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100'
+                            : 'bg-blue-600 hover:bg-blue-500 border-blue-600 text-white'
+                        }`}
+                      >
+                        <KeyRound className="w-3.5 h-3.5" />
+                        <span>
+                          {showNewPasswordForm
+                            ? language === 'rw'
+                              ? 'Funga'
+                              : 'Cancel'
+                            : language === 'rw'
+                            ? 'New Password'
+                            : 'New Password'}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-5">
+                    <div className="px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#060B19] border border-slate-200 dark:border-slate-800">
+                      <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                        ESP32 Connection
+                      </p>
+                      <p
+                        className={`text-xs font-bold mt-1 ${
+                          !schoolEsp32Live.linked
+                            ? 'text-slate-600 dark:text-slate-300'
+                            : schoolEsp32Live.online
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-amber-700 dark:text-amber-400'
+                        }`}
+                      >
+                        {!schoolEsp32Live.linked
+                          ? 'Not Linked'
+                          : schoolEsp32Live.online
+                          ? `Online (${schoolEsp32Live.serialNumber || 'ESP32'})`
+                          : 'Offline'}
+                      </p>
+                    </div>
+                    <div className="px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#060B19] border border-slate-200 dark:border-slate-800">
+                      <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                        Button 1 Access
+                      </p>
+                      <p className="text-xs font-bold mt-1 text-slate-900 dark:text-white">
+                        {schoolEsp32Live.keypadLocked === true
+                          ? 'LOCKED'
+                          : schoolEsp32Live.keypadLocked === false
+                          ? 'ENABLED'
+                          : schoolConfig.hardware?.config?.keypadLockEnabled
+                          ? 'LOCKED'
+                          : 'ENABLED'}
+                      </p>
+                    </div>
+                    <div className="px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#060B19] border border-slate-200 dark:border-slate-800">
+                      <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                        Hardware Mode
+                      </p>
+                      <p
+                        className={`text-xs font-bold mt-1 ${
+                          schoolEsp32Live.hardwareManualMode === true
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : 'text-emerald-700 dark:text-emerald-400'
+                        }`}
+                      >
+                        {schoolEsp32Live.hardwareManualMode === true ? 'MANUAL' : 'AUTOMATIC'}
+                      </p>
+                    </div>
+                  </div>
+
+                  {!schoolConfig.hardware?.config?.keypadPinHash && !showNewPasswordForm && (
+                    <div className="mb-4 px-3.5 py-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-300">
+                      <span>
+                        {language === 'rw'
+                          ? 'Nta password irashyirwaho. Kanda New Password kugirango uyishyireho.'
+                          : 'No hardware password set yet. Click New Password to create one.'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setKeypadLockEnabledInput(true);
+                          setShowNewPasswordForm(true);
+                        }}
+                        className="px-2.5 py-1 rounded-md bg-amber-600 hover:bg-amber-500 text-white font-semibold cursor-pointer"
+                      >
+                        New Password
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Main Unlock Form */}
+                  <form onSubmit={handleEnableButtonsWithPin} className="space-y-4">
+                    <div>
+                      <label
+                        htmlFor="unlock-buttons-pin-input"
+                        className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+                      >
+                        {language === 'rw'
+                          ? 'Andika Password yo Gufungura za Button'
+                          : 'Enter Saved Password (4–8 digits)'}
+                      </label>
+                      <div className="relative">
+                        <input
+                          id="unlock-buttons-pin-input"
+                          type={showUnlockButtonPin ? 'text' : 'password'}
+                          inputMode="numeric"
+                          pattern="[0-9]*"
+                          maxLength={8}
+                          autoComplete="off"
+                          required
+                          disabled={!schoolConfig.hardware?.config?.keypadPinHash}
+                          value={unlockButtonPinInput}
+                          onChange={(e) =>
+                            setUnlockButtonPinInput(
+                              e.target.value.replace(/\D/g, '').slice(0, 8)
+                            )
+                          }
+                          placeholder={
+                            schoolConfig.hardware?.config?.keypadPinHash
+                              ? 'Enter PIN to enable buttons'
+                              : 'Click New Password first'
+                          }
+                          className="w-full pr-10 pl-3.5 py-2.5 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#060B19] text-slate-900 dark:text-white disabled:opacity-50 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowUnlockButtonPin((prev) => !prev)}
+                          aria-label={showUnlockButtonPin ? 'Hide PIN' : 'Show PIN'}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                        >
+                          {showUnlockButtonPin ? (
+                            <EyeOff className="w-4 h-4" />
+                          ) : (
+                            <Eye className="w-4 h-4" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-3">
+                      <button
+                        type="submit"
+                        disabled={
+                          unlockingButtons || !schoolConfig.hardware?.config?.keypadPinHash
+                        }
+                        className="flex-1 inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-sm font-semibold transition-colors cursor-pointer"
+                      >
+                        <Unlock className="w-4 h-4" />
+                        <span>
+                          {unlockingButtons
+                            ? 'Enabling...'
+                            : language === 'rw'
+                            ? 'Fungura za Button'
+                            : 'Enable Buttons'}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={
+                          lockingButtons || !schoolConfig.hardware?.config?.keypadLockEnabled
+                        }
+                        onClick={() => void handleLockButtonsNow()}
+                        className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#060B19] hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 text-slate-700 dark:text-slate-200 text-sm font-semibold transition-colors cursor-pointer"
+                      >
+                        <Lock className="w-4 h-4" />
+                        <span>{language === 'rw' ? 'Funga Ubu' : 'Lock Now'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowNewPasswordForm((prev) => {
+                            const next = !prev;
+                            if (next && !schoolConfig.hardware?.config?.keypadPinHash) {
+                              setKeypadLockEnabledInput(true);
+                            }
+                            return next;
+                          });
+                        }}
+                        className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 hover:bg-blue-100 dark:hover:bg-blue-900/60 text-blue-700 dark:text-cyan-300 text-sm font-semibold transition-colors cursor-pointer"
+                      >
+                        <KeyRound className="w-4 h-4" />
+                        <span>New Password</span>
+                      </button>
+                    </div>
+                  </form>
+
+                  {/* Expandable New / Change Password Form (Only shown when New Password button is clicked) */}
+                  {showNewPasswordForm && (
+                    <form
+                      onSubmit={handleSaveKeypadSettings}
+                      className="mt-6 pt-5 border-t border-slate-200 dark:border-slate-800 space-y-4"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                          <KeyRound className="w-4 h-4 text-blue-600 dark:text-cyan-400" />
+                          <span>
+                            {language === 'rw'
+                              ? 'Shyiraho / Hindura Password Nshya'
+                              : 'Set / Update Hardware Password'}
+                          </span>
+                        </h3>
+                        <button
+                          type="button"
+                          onClick={() => setShowNewPasswordForm(false)}
+                          className="text-xs font-semibold text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer"
+                        >
+                          {language === 'rw' ? 'Funga' : 'Close'}
+                        </button>
+                      </div>
+
+                      <label className="flex items-start gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#060B19] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={keypadLockEnabledInput}
+                          onChange={(e) => setKeypadLockEnabledInput(e.target.checked)}
+                          className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                        />
+                        <div>
+                          <span className="block text-sm font-semibold text-slate-900 dark:text-white">
+                            {language === 'rw'
+                              ? 'Funga za Button na Password'
+                              : 'Require Password to Enable Hardware Buttons'}
+                          </span>
+                          <span className="block text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                            {language === 'rw'
+                              ? 'Iyo ifunze, Button 1 ntiyemera gukora kugeza password yemejwe.'
+                              : 'When enabled, physical Button 1 stays locked until unlocked by password.'}
+                          </span>
+                        </div>
+                      </label>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div>
+                          <label
+                            htmlFor="keypad-pin-input"
+                            className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+                          >
+                            {schoolConfig.hardware?.config?.keypadPinHash
+                              ? language === 'rw'
+                                ? 'Password Nshya (4–8 digits)'
+                                : 'New Password (4–8 digits, optional)'
+                              : language === 'rw'
+                              ? 'Password Nshya (4–8 digits) *'
+                              : 'New Password (4–8 digits) *'}
+                          </label>
+                          <div className="relative">
+                            <input
+                              id="keypad-pin-input"
+                              type={showKeypadPin ? 'text' : 'password'}
+                              inputMode="numeric"
+                              pattern="[0-9]*"
+                              maxLength={8}
+                              autoComplete="new-password"
+                              required={
+                                keypadLockEnabledInput &&
+                                !schoolConfig.hardware?.config?.keypadPinHash
+                              }
+                              value={keypadPinInput}
+                              onChange={(e) =>
+                                setKeypadPinInput(e.target.value.replace(/\D/g, '').slice(0, 8))
+                              }
+                              placeholder={
+                                schoolConfig.hardware?.config?.keypadPinHash
+                                  ? `Saved (${
+                                      schoolConfig.hardware?.config?.keypadPinLength || 4
+                                    } digits) — type to change`
+                                  : 'e.g. 2580'
+                              }
+                              className="w-full pr-10 pl-3.5 py-2.5 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#060B19] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowKeypadPin((prev) => !prev)}
+                              aria-label={showKeypadPin ? 'Hide PIN' : 'Show PIN'}
+                              className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                            >
+                              {showKeypadPin ? (
+                                <EyeOff className="w-4 h-4" />
+                              ) : (
+                                <Eye className="w-4 h-4" />
+                              )}
+                            </button>
+                          </div>
+                        </div>
+
+                        <div>
+                          <label
+                            htmlFor="keypad-pin-confirm"
+                            className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+                          >
+                            {language === 'rw'
+                              ? 'Emeza Password (Confirm PIN)'
+                              : 'Confirm Password'}
+                          </label>
+                          <input
+                            id="keypad-pin-confirm"
+                            type={showKeypadPin ? 'text' : 'password'}
+                            inputMode="numeric"
+                            pattern="[0-9]*"
+                            maxLength={8}
+                            autoComplete="new-password"
+                            required={keypadPinInput.length > 0}
+                            value={keypadPinConfirmInput}
+                            onChange={(e) =>
+                              setKeypadPinConfirmInput(
+                                e.target.value.replace(/\D/g, '').slice(0, 8)
+                              )
+                            }
+                            placeholder="Re-enter 4–8 digits"
+                            className="w-full px-3.5 py-2.5 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#060B19] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
+                        <div>
+                          <label
+                            htmlFor="keypad-autolock-select"
+                            className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+                          >
+                            {language === 'rw'
+                              ? 'Igihe Yifungira (Auto-Lock)'
+                              : 'Auto-Lock Timer'}
+                          </label>
+                          <select
+                            id="keypad-autolock-select"
+                            value={keypadAutoLockSecInput}
+                            onChange={(e) => setKeypadAutoLockSecInput(Number(e.target.value))}
+                            className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#060B19] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
+                          >
+                            <option value={30}>30 seconds</option>
+                            <option value={45}>45 seconds (Recommended)</option>
+                            <option value={60}>60 seconds (1 minute)</option>
+                            <option value={120}>120 seconds (2 minutes)</option>
+                            <option value={300}>300 seconds (5 minutes)</option>
+                          </select>
+                        </div>
+
+                        <div className="flex justify-end">
+                          <button
+                            type="submit"
+                            disabled={savingKeypadSettings}
+                            className="w-full inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white text-sm font-semibold transition-colors cursor-pointer"
+                          >
+                            <KeyRound className="w-4 h-4" />
+                            <span>
+                              {savingKeypadSettings
+                                ? 'Saving...'
+                                : language === 'rw'
+                                ? 'Bika Password'
+                                : 'Save Password'}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+                    </form>
+                  )}
+                </section>
+
+                {/* Compact collapsible Keypad Wiring / Usage Reference */}
+                <details className="bg-white dark:bg-[#0B1224] border border-slate-200 dark:border-slate-800 rounded-xl px-5 py-3">
+                  <summary className="text-xs font-semibold text-slate-600 dark:text-slate-300 cursor-pointer select-none">
+                    {language === 'rw'
+                      ? 'Uko 4x4 Keypad ikoreshwa & Pins za ESP32 (V2.32)'
+                      : 'ESP32 4x4 Keypad Keys & GPIO Pinout (V2.32)'}
+                  </summary>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mt-3 pt-3 border-t border-slate-100 dark:border-slate-800 text-xs">
+                    <div className="space-y-1 text-slate-600 dark:text-slate-300">
+                      <p className="font-semibold text-slate-800 dark:text-slate-200">Keypad Keys</p>
+                      <p>0–9: Enter PIN (**** on LCD)</p>
+                      <p>#: Submit PIN & Enable Button 1</p>
+                      <p>*: Backspace / Re-lock Immediately</p>
+                    </div>
+                    <div className="font-mono text-slate-700 dark:text-slate-300">
+                      <p className="font-sans font-semibold text-slate-800 dark:text-slate-200 mb-1">
+                        Rows (Pins 1–4)
+                      </p>
+                      <p>R1→32 · R2→33 · R3→25 · R4→26</p>
+                    </div>
+                    <div className="font-mono text-slate-700 dark:text-slate-300">
+                      <p className="font-sans font-semibold text-slate-800 dark:text-slate-200 mb-1">
+                        Cols (Pins 5–8)
+                      </p>
+                      <p>C1→27 · C2→23 · C3→17 · C4→16</p>
+                    </div>
+                  </div>
+                </details>
+              </>
+            )}
+          </div>
         )}
       </main>
 
@@ -5481,12 +6986,12 @@ export function ConsolePage({
             <div className="flex items-start justify-between gap-4 mb-4">
               <div>
                 <h3 className="font-display text-lg font-bold text-slate-900 dark:text-white">
-                  BellCraft ESP32 Firmware V2.10 — Real-Time 1–3s Offline Detection + Instant Command
+                  BellCraft ESP32 Firmware V2.36 — 2-Way Web/Button Mode Sync + Manual Cloud Ring + Lock
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Sends ultra-fast 0.9s keep-alive presence pings (~1–3s power-loss offline
-                  detection), polls commands first on boot, blocks duplicate/expired triggers, and
-                  persists up to 40 activities in Flash NVS/EEPROM.
+                  Synchronizes Automatic/Manual mode 2-ways between Web Dashboard and physical Button 1,
+                  includes Admin ON/OFF Billing Lock (LCD LOCKED), 4x4 Matrix Keypad security,
+                  strongest-RSSI multi-WiFi roaming, and EEPROM offline timetable.
                 </p>
               </div>
               <button
@@ -5754,38 +7259,87 @@ export function ConsolePage({
                   <option value="high">Active-HIGH (HIGH = ON)</option>
                 </select>
               </div>
-              <div className="sm:col-span-3">
-                <label
-                  htmlFor="firmware-wifi-ssid"
-                  className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
-                >
-                  School WiFi Name (Optional)
-                </label>
-                <input
-                  id="firmware-wifi-ssid"
-                  type="text"
-                  value={firmwareWifiSsid}
-                  onChange={(e) => setFirmwareWifiSsid(e.target.value)}
-                  placeholder="SCHOOL_WIFI_NAME"
-                  className="w-full px-3.5 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060B19] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                />
-              </div>
-              <div className="sm:col-span-3">
-                <label
-                  htmlFor="firmware-wifi-pass"
-                  className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
-                >
-                  School WiFi Password (Optional)
-                </label>
-                <input
-                  id="firmware-wifi-pass"
-                  type="text"
-                  value={firmwareWifiPass}
-                  onChange={(e) => setFirmwareWifiPass(e.target.value)}
-                  placeholder="SCHOOL_WIFI_PASSWORD"
-                  className="w-full px-3.5 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060B19] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                />
-              </div>
+              {firmwareWifiNetworks.map((net, idx) => (
+                <div key={idx} className="sm:col-span-6 grid grid-cols-1 sm:grid-cols-6 gap-3 items-end">
+                  <div className="sm:col-span-3">
+                    <label
+                      htmlFor={`firmware-wifi-ssid-${idx}`}
+                      className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+                    >
+                      {idx === 0 ? 'School WiFi Name (Optional)' : `WiFi ${idx + 1} Name (SSID)`}
+                    </label>
+                    <input
+                      id={`firmware-wifi-ssid-${idx}`}
+                      type="text"
+                      value={net.ssid}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setFirmwareWifiNetworks((prev) =>
+                          prev.map((item, i) => (i === idx ? { ...item, ssid: val } : item))
+                        );
+                      }}
+                      placeholder={idx === 0 ? 'SCHOOL_WIFI_NAME' : `SCHOOL_WIFI_${idx + 1}_NAME`}
+                      className="w-full px-3.5 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060B19] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                  </div>
+                  <div className={idx > 0 ? 'sm:col-span-2' : 'sm:col-span-3'}>
+                    <label
+                      htmlFor={`firmware-wifi-pass-${idx}`}
+                      className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+                    >
+                      {idx === 0
+                        ? 'School WiFi Password (Optional)'
+                        : `WiFi ${idx + 1} Password`}
+                    </label>
+                    <input
+                      id={`firmware-wifi-pass-${idx}`}
+                      type="text"
+                      value={net.pass}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setFirmwareWifiNetworks((prev) =>
+                          prev.map((item, i) => (i === idx ? { ...item, pass: val } : item))
+                        );
+                      }}
+                      placeholder={
+                        idx === 0 ? 'SCHOOL_WIFI_PASSWORD' : `SCHOOL_WIFI_${idx + 1}_PASSWORD`
+                      }
+                      className="w-full px-3.5 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060B19] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                  </div>
+                  {idx > 0 && (
+                    <div className="sm:col-span-1 flex justify-end">
+                      <button
+                        type="button"
+                        aria-label={`Remove WiFi ${idx + 1}`}
+                        onClick={() =>
+                          setFirmwareWifiNetworks((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                        className="w-full sm:w-auto inline-flex items-center justify-center gap-1 px-3 py-2 text-xs font-semibold text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800/60 hover:bg-rose-100 dark:hover:bg-rose-900/40 rounded-lg cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span className="sm:hidden">Remove</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ))}
+              {firmwareWifiNetworks.length < 8 && (
+                <div className="sm:col-span-6 flex justify-start">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setFirmwareWifiNetworks((prev) =>
+                        prev.length < 8 ? [...prev, { ssid: '', pass: '' }] : prev
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-blue-600 dark:text-blue-400 bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800/60 hover:bg-blue-100 dark:hover:bg-blue-900/40 rounded-lg cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add WiFi &amp; Password</span>
+                  </button>
+                </div>
+              )}
             </div>
 
             {(() => {
@@ -5797,10 +7351,16 @@ export function ConsolePage({
               const targetSchoolKeyPreview = rawSchoolName
                 ? toSchoolBridgeKey(rawSchoolName)
                 : '';
-              const safeWifiSsidLiteral = escapeCpp(firmwareWifiSsid.trim() || 'SCHOOL_WIFI_NAME');
-              const safeWifiPassLiteral = escapeCpp(
-                firmwareWifiPass.trim() || 'SCHOOL_WIFI_PASSWORD'
-              );
+              const wifiNetworkRowsCpp = firmwareWifiNetworks
+                .map((net, idx) => {
+                  const ssidFallback = idx === 0 ? 'SCHOOL_WIFI_NAME' : `SCHOOL_WIFI_${idx + 1}_NAME`;
+                  const passFallback =
+                    idx === 0 ? 'SCHOOL_WIFI_PASSWORD' : `SCHOOL_WIFI_${idx + 1}_PASSWORD`;
+                  const safeSsid = escapeCpp(net.ssid.trim() || ssidFallback);
+                  const safePass = escapeCpp(net.pass.trim() || passFallback);
+                  return `  { "${safeSsid}", "${safePass}" }`;
+                })
+                .join(',\n');
               const safePin = Math.max(0, Math.min(39, Math.round(Number(firmwareRelayPin || 2))));
               const relayOnVal = firmwareRelayActiveLow ? 'LOW' : 'HIGH';
               const relayOffVal = firmwareRelayActiveLow ? 'HIGH' : 'LOW';
@@ -5808,20 +7368,33 @@ export function ConsolePage({
               const sketch = `/*
   ============================================================
   BellCraft Automatic School Bell
-  ESP32 FIRMWARE V2.10 - 0.9S LIVE PRESENCE (1-3S OFFLINE) + INSTANT COMMAND + EEPROM
+  ESP32 FIRMWARE V2.36 - 2-WAY AUTO/MANUAL SYNC + MANUAL CLOUD RING + LOCK + KEYPAD
 
-  Features:
-  - Direct Firebase Realtime Database HTTPS (Zero 302 Redirects)
-  - Real-Time 0.9s Keep-Alive Presence Ping: Reuses open TLS socket (~90ms)
-    so Dashboard detects ESP32 power/network loss within ~1-3 seconds
-  - First-Boot Instant Response: Polls cloud command BEFORE heartbeat & schedule
-    sync, and never holds 2 TLS sockets open simultaneously (zero heap exhaustion)
-  - Immediate Manual/Test Execution: Manual commands never wait 12s for NTP sync
-  - Command Delivery ACK & Chunked Binary Flash NVS/EEPROM (up to 40 slots)
-  - Auto-Timezone Sync & Pre-Flight Guard: Checks clock, profile, and expiry
-  - Works Offline AND Even When Browser Is Closed
+  Dual-Core Separation (Zero Lag, Zero Flash Stalls, Low Heat):
+  - CORE 1 (hardwareControlTask, Priority 3 + IRAM GPIO Interrupts):
+    * 2-Way Mode Sync: Web Dashboard (Automatic/Manual) <-> Physical Button 1 (AU/MN) stay synchronized!
+    * Remote Billing Lock (ON/OFF switch from BellCraft Admin): displays LOCKED & blocks everything when OFF
+    * 4x4 Matrix Keypad (no external library!) protects Button 1 (AUTO <-> MANUAL & Manual Ring)
+    * Password configured remotely in Web Settings (SHA-256 verified online & offline from NVS!)
+    * Buttons 1/2/3 (GPIO 14/19/13) via hardware interrupts -> 0ms touch response
+    * Relay (GPIO ${safePin}): Exam 3x (2s ON/1s OFF) Start/End + 1s Beep at exact 1/2 Exam Time
+    * LCD 16x2 (HH:MM:SS DAY AU): Shows Current Activity -> NEX <Next> -> HH:MM No Activ.
+    * Autonomous EEPROM Timetable Engine + 400kHz I2C LCD (zero WiFi/Flash blocking!)
+  - CORE 0 (networkSyncTask, Priority 1):
+    * Multi-WiFi: Scans RSSI & connects/roams automatically to strongest Wi-Fi signal
+    * Firebase RTDB timestamp + HTTPS Date + NTP clock sync + live Hardware Manual Mode telemetry
+    * Reuses warm TLS socket for schedules.json (fixes Code=-1 & avoids dropping live poll)
+  - Thermal Optimization: 160MHz CPU clock + dual persistent TLS sockets + clean task sleep
+
+  Pinout:
+  - I2C LCD (16x2, 0x27/0x3F) & optional DS3231 RTC (0x68): SDA = GPIO 21, SCL = GPIO 22
+  - Button 1 (GPIO 14, to GND): Hold >= 1.0s toggles AUTO <-> MANUAL | Click rings in MANUAL mode (Keypad Unlock if enabled)
+  - Button 2 (GPIO 19, to GND): Scroll UP saved EEPROM activities
+  - Button 3 (GPIO 13, to GND): Scroll DOWN saved EEPROM activities
+  - 4x4 Matrix Keypad: Rows (R1-R4) = GPIO 32, 33, 25, 26 | Cols (C1-C4) = GPIO 27, 23, 17, 16
+  - LED Green (GPIO 4): ON when bell rings | LED Red (GPIO 5): ON when online, OFF when offline
+  - Relay Pin (GPIO ${safePin}): ${relayModeLabel} (${relayOnVal} = ON, ${relayOffVal} = OFF)
   - School Identification (${rawSchoolName || 'Unassigned'})
-  - ${relayModeLabel} Relay (${relayOnVal} = ON, ${relayOffVal} = OFF)
   ============================================================
 */
 
@@ -5829,37 +7402,70 @@ export function ConsolePage({
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include <Preferences.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include "mbedtls/md.h"
 #include <time.h>
+#include <sys/time.h>
 
-// 1. WIFI CONFIGURATION
-const char* WIFI_SSID = "${safeWifiSsidLiteral}";
-const char* WIFI_PASS = "${safeWifiPassLiteral}";
+// 1. MULTI-WIFI CONFIGURATION (ESP32 picks strongest RSSI & auto-roams automatically)
+struct WifiNetwork {
+  const char* ssid;
+  const char* pass;
+};
+
+const WifiNetwork WIFI_NETWORKS[] = {
+${wifiNetworkRowsCpp}
+};
+const int WIFI_NETWORK_COUNT = sizeof(WIFI_NETWORKS) / sizeof(WIFI_NETWORKS[0]);
 
 // 2. FIREBASE RTDB CONFIGURATION (Public HTTPS, Zero 302)
 const char* RTDB_URL    = "${REALTIME_DB_URL}";
 const char* SCHOOL_NAME = "${safeSchoolNameLiteral}";
-const char* FW_VERSION  = "2.10";
+const char* FW_VERSION  = "2.37";
 
-// 3. RELAY & OPTIONAL MANUAL BUTTON CONFIGURATION
+// 3. RELAY, BUTTONS, 4x4 KEYPAD, LEDS & I2C LCD/RTC CONFIGURATION
 int activeRelayPin = ${safePin};
-#define RELAY_ON  ${relayOnVal}
-#define RELAY_OFF ${relayOffVal}
-#define MANUAL_BTN_PIN -1  // Optional: set GPIO (e.g. 4) wired to GND for offline manual ring
+#define RELAY_ON                 ${relayOnVal}
+#define RELAY_OFF                ${relayOffVal}
+#define ALLOW_REMOTE_PIN_CHANGE  false // Keep false so server defaults don't move your wired Relay GPIO
+#define BTN1_MANUAL_PIN          14    // Hold 1.0s = Auto/Manual toggle | 1-Click = Ring (Manual only)
+#define BTN2_UP_PIN              19    // Scroll UP saved EEPROM activities (active LOW to GND)
+#define BTN3_DOWN_PIN            13    // Scroll DOWN saved EEPROM activities (active LOW to GND)
+#define LED_GREEN_PIN            4     // Green LED: ON when bell starts/rings
+#define LED_RED_PIN              5     // Red LED: ON when connected to network, else OFF
+#define LCD_I2C_ADDR             0x27  // Change to 0x3F if your I2C LCD backpack uses 0x3F
+#define RTC_DS3231_ADDR          0x68  // Optional DS3231/DS1307 I2C RTC on same SDA=21/SCL=22
+#define LCD_SDA_PIN              21
+#define LCD_SCL_PIN              22
+#define KEYPAD_ENABLED           true  // Native 4x4 Matrix Keypad (zero extra library required)
+const uint8_t KEYPAD_ROW_PINS[4] = { 32, 33, 25, 26 };
+const uint8_t KEYPAD_COL_PINS[4] = { 27, 23, 17, 16 };
+const char KEYPAD_MAP[4][4] = {
+  { '1', '2', '3', 'A' },
+  { '4', '5', '6', 'B' },
+  { '7', '8', '9', 'C' },
+  { '*', '0', '#', 'D' }
+};
 
-// 4. TIMING CONFIGURATION (0.9s Live Presence + Cold-TLS Safe + Zero-Lag)
-const unsigned long POLL_INTERVAL_MS          = 250;
-const unsigned long FAST_RETRY_INTERVAL_MS    = 350;
-const unsigned long OFFLINE_POLL_RETRY_MS     = 10000;
-const int OFFLINE_FAIL_THRESHOLD              = 8;
-const unsigned long PRESENCE_PING_INTERVAL_MS = 900;
-const unsigned long TLS_REFRESH_INTERVAL_MS   = 90000;
+// 4. TIMING & THERMAL TUNING (Cool-Run 160MHz + Persistent Sockets + Fast Offline Failover)
+const unsigned long POLL_INTERVAL_MS          = 650;  // Balanced 650ms poll saves ~60% TLS/RF heat
+const unsigned long FAST_RETRY_INTERVAL_MS    = 500;
+const unsigned long OFFLINE_POLL_RETRY_MS     = 5000;
+const int OFFLINE_FAIL_THRESHOLD              = 2;    // Declare network offline cleanly on 2 failures
+const unsigned long PRESENCE_PING_INTERVAL_MS = 1600; // Fits safely inside dashboard 3.2s window
+const unsigned long TLS_REFRESH_INTERVAL_MS   = 180000;
 const unsigned long HEARTBEAT_INTERVAL_MS     = 30000;
-const unsigned long WIFI_RETRY_MS             = 8000;
-const unsigned long HTTP_TIMEOUT_MS           = 4500;
-const unsigned long HTTP_CONNECT_TIMEOUT_MS   = 4500;
-const int DEFAULT_DURATION_SEC              = 5;
-const int MAX_DURATION_SEC                  = 300;
-#define MAX_OFFLINE_SLOTS 40
+const unsigned long POLL_HTTP_TIMEOUT_MS      = 2800; // Allows reliable TLS while detecting dropouts fast
+const unsigned long SYNC_HTTP_TIMEOUT_MS      = 8500;
+const unsigned long EXAM_ON_MS                = 2000; // Exam: 2 seconds ON per beep
+const unsigned long EXAM_OFF_MS               = 1000; // Exam: 1 second OFF gap between the 3 beeps
+const unsigned long BTN_DEBOUNCE_MS           = 25;   // Crisp 25ms debounce woken immediately by ISR
+const unsigned long BTN1_HOLD_MODE_MS         = 1000; // Hold 1.0s to switch Auto <-> Manual
+const unsigned long NVS_CLOCK_SAVE_MS         = 600000UL; // Save backup clock every 10 min
+const int DEFAULT_DURATION_SEC                = 5;
+const int MAX_DURATION_SEC                    = 300;
+#define MAX_OFFLINE_SLOTS 60
 #define NVS_CHUNK_SLOTS   10
 
 struct OfflineBellSlot {
@@ -5869,14 +7475,52 @@ struct OfflineBellSlot {
   char endTime[6];
   char profile[12];
   char examDate[12];
+  char examStartDate[12];
+  char examEndDate[12];
   uint8_t dayMask;
   int32_t durationSec;
   uint8_t enabled;
 };
 
-// 5. SYSTEM & OFFLINE FAILOVER VARIABLES
+time_t scheduleDateTimeEpoch(const char* date, const char* hhmm) {
+  if (!date || strlen(date) != 10 || !hhmm || strlen(hhmm) != 5) return 0;
+  int year = 0, month = 0, day = 0, hour = 0, minute = 0;
+  if (sscanf(date, "%4d-%2d-%2d", &year, &month, &day) != 3 ||
+      sscanf(hhmm, "%2d:%2d", &hour, &minute) != 2 ||
+      month < 1 || month > 12 || day < 1 || day > 31 ||
+      hour < 0 || hour > 23 || minute < 0 || minute > 59) return 0;
+  struct tm target = {};
+  target.tm_year = year - 1900;
+  target.tm_mon = month - 1;
+  target.tm_mday = day;
+  target.tm_hour = hour;
+  target.tm_min = minute;
+  target.tm_isdst = -1;
+  return mktime(&target);
+}
+
+struct PendingCloudAction {
+  bool hasStart;
+  bool hasStop;
+  bool isExam;
+  bool isManualOrTest;
+  int durationSec;
+  String commandId;
+  String title;
+};
+
+// Survives ESP32 soft/brownout/watchdog resets in RTC RAM without wearing flash
+RTC_DATA_ATTR uint32_t rtcClockMagic = 0;
+RTC_DATA_ATTR time_t rtcLastEpoch    = 0;
+
+// 5. SYSTEM, HARDWARE UI & MULTI-CORE SYNC VARIABLES
+SemaphoreHandle_t sysMutex         = NULL; // Held ONLY for <50us RAM copies (never HTTP/NVS!)
+TaskHandle_t hardwareTaskHandle    = NULL; // Pinned to Core 1 (Priority 3)
+TaskHandle_t networkTaskHandle     = NULL; // Pinned to Core 0 (Priority 1)
 OfflineBellSlot offlineSlots[MAX_OFFLINE_SLOTS];
+OfflineBellSlot stagingSlots[MAX_OFFLINE_SLOTS]; // Core 0 staging buffer prevents locking Core 1
 int offlineSlotCount               = 0;
+int selectedSlotIdx                = 0;
 String chipIdHex                   = "";
 String activeSchoolKey             = "";
 String lastCommandId               = "";
@@ -5884,34 +7528,253 @@ String lastLinkedSchool            = "";
 String lastPollUrl                 = "";
 String cachedActiveProfile         = "Studying";
 String lastOfflineTriggerKey       = "";
+String lastOfflineMinuteKey        = "";
+String lastHalfTriggerKey          = "";
 String lastOnlineTriggerMinute     = "";
 String pendingAckCmdId             = "";
-bool deviceAssigned                = true;
-bool ringing                       = false;
+String currentBellTitle            = "Bell Ringing";
+String liveCurrentActTitle         = "";
+String liveCurrentActStart         = "";
+String liveCurrentActEnd           = "";
+String liveNextActTitle            = "";
+String liveNextActTime             = "";
+String liveNextActDate             = "";
+String lastLcdLine0                = "";
+String lastLcdLine1                = "";
+String lcdNoticeLine0              = "";
+String lcdNoticeLine1              = "";
+String keypadPinHash               = "";
+String keypadBuffer                = "";
+String lastKeypadActionId          = "";
+String lastWebModeActionId         = "";
+String pendingHwModeActId          = "";
+uint32_t hwModeSeq                 = 0;
+bool keypadLockEnabled             = false;
+bool keypadUnlocked                = false;
+int keypadAutoLockSec              = 45;
+int keypadWrongAttempts            = 0;
+unsigned long keypadUnlockUntilMs  = 0;
+unsigned long keypadLastDigitMs    = 0;
+unsigned long keypadLockoutUntilMs = 0;
+volatile int pendingKeypadNotice   = 0;
+volatile int pendingWebModeNotice  = 0;
+volatile bool pendingSecurityReport = false;
+volatile bool pendingHwModeReport  = false;
+volatile bool isrBtn1Touched       = false;
+volatile bool isrBtn2Touched       = false;
+volatile bool isrBtn3Touched       = false;
+volatile bool deviceAssigned       = true;
+volatile bool espManualMode        = false; // false = AUTOMATIC (Web+EEPROM), true = MANUAL (Dashboard/Button 1 Manual)
+volatile bool ringing              = false;
+volatile bool relayPulseOn         = false;
+volatile bool examRingActive       = false;
+volatile int examBeepStep          = 0;
+volatile bool wifiLinkUp           = false;
+volatile bool hwRtcPresent         = false;
+volatile bool ntpTimeSynced        = false;
 bool wifiStarted                   = false;
 bool ntpConfigured                 = false;
 bool ntpSyncedLogged               = false;
-bool offlineAutoRing               = true;
-bool relayGlobalEnabled            = true;
-bool pendingScheduleSync           = true;
+volatile bool netClockVerified     = false;
+volatile bool offlineAutoRing      = true;
+volatile bool relayGlobalEnabled   = true;
+volatile bool serviceLocked        = false;
+volatile bool pendingScheduleSync  = true;
+volatile bool pendingLcdRefresh    = false;
+volatile bool pendingRtcWrite      = false;
+volatile bool pendingSaveLastCmd   = false;
+volatile bool pendingSaveManMode   = false;
+volatile bool pendingSaveModeAct   = false;
 bool wasOfflineMode                = false;
 bool nvsVerified                   = false;
 bool firstPollAttempted            = false;
-int timezoneOffsetMin              = ${-new Date().getTimezoneOffset()};
-int consecutivePollFails           = 0;
+volatile int timezoneOffsetMin     = ${-new Date().getTimezoneOffset()};
+volatile int consecutivePollFails  = 0;
 double lastSyncedScheduleTs        = 0.0;
 unsigned long ringStopAtMs         = 0;
 unsigned long lastPollMs           = 0;
 unsigned long lastHeartbeatMs      = 0;
 unsigned long lastWifiRetryMs      = 0;
-unsigned long lastSuccessfulPollMs = 0;
+volatile unsigned long lastSuccessfulPollMs = 0;
 unsigned long lastTlsRefreshMs     = 0;
 unsigned long lastOfflineCheckMs   = 0;
 unsigned long lastOfflineLogMs     = 0;
 unsigned long lastSchedSyncTryMs   = 0;
 unsigned long lastPresencePingMs   = 0;
+unsigned long lastLcdRefreshMs     = 0;
+unsigned long lastBrowseAtMs       = 0;
+unsigned long lcdNoticeUntilMs     = 0;
+unsigned long lastNvsClockSaveMs   = 0;
+unsigned long lastRtcRamSaveMs     = 0;
+int activeWifiIdx                  = -1;
+int fallbackWifiCursor             = 0;
+unsigned long wifiAttemptStartedMs = 0;
+unsigned long lastWifiScanAtMs     = 0;
+unsigned long lastWifiRoamAtMs     = 0;
+bool wifiAsyncScanRunning          = false;
+unsigned long wifiFailedUntilMs[8] = {0};
+PendingCloudAction pendingCloud    = {false, false, false, false, 5, "", ""};
 Preferences preferences;
-HTTPClient pollHttp;
+HTTPClient pollHttp;      // Dedicated keep-alive HTTPS client for schools/<key>/live.json
+HTTPClient deviceHttp;    // Dedicated keep-alive HTTPS client for devices/<chipId>.json
+LiquidCrystal_I2C lcd(LCD_I2C_ADDR, 16, 2);
+
+inline void lockState()   { if (sysMutex) xSemaphoreTake(sysMutex, portMAX_DELAY); }
+inline void unlockState() { if (sysMutex) xSemaphoreGive(sysMutex); }
+
+void IRAM_ATTR wakeHardwareTaskFromISR() {
+  BaseType_t woken = pdFALSE;
+  if (hardwareTaskHandle != NULL) {
+    vTaskNotifyGiveFromISR(hardwareTaskHandle, &woken);
+    if (woken) portYIELD_FROM_ISR();
+  }
+}
+void IRAM_ATTR onBtn1FallISR() { isrBtn1Touched = true; wakeHardwareTaskFromISR(); }
+void IRAM_ATTR onBtn2FallISR() { isrBtn2Touched = true; wakeHardwareTaskFromISR(); }
+void IRAM_ATTR onBtn3FallISR() { isrBtn3Touched = true; wakeHardwareTaskFromISR(); }
+
+bool isExamProfileStr(const char* prof) {
+  if (!prof) return false;
+  return (strncasecmp(prof, "Exam", 4) == 0);
+}
+
+bool isNetworkOfflineNow() {
+  if (!wifiLinkUp || WiFi.status() != WL_CONNECTED) return true;
+  if (consecutivePollFails >= OFFLINE_FAIL_THRESHOLD) return true;
+  unsigned long nowMs = millis();
+  if (lastSuccessfulPollMs == 0 && nowMs > 6500) return true;
+  if (lastSuccessfulPollMs > 0 && (nowMs - lastSuccessfulPollMs > 6500)) return true;
+  return false;
+}
+
+// Instant Wi-Fi state callbacks (0ms offline detection, logs once per drop)
+void onWiFiEvent(WiFiEvent_t event) {
+  static bool wifiOffLogged = false;
+  switch (event) {
+    case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+      wifiLinkUp = true;
+      wifiOffLogged = false;
+      pendingLcdRefresh = true;
+      Serial.println("[WIFI EVENT] Connected! IP=" + WiFi.localIP().toString());
+      break;
+    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
+    case ARDUINO_EVENT_WIFI_STA_LOST_IP:
+      wifiLinkUp = false;
+      consecutivePollFails = OFFLINE_FAIL_THRESHOLD;
+      pendingLcdRefresh = true;
+      if (!wifiOffLogged) {
+        wifiOffLogged = true;
+        Serial.println("[WIFI EVENT] Wi-Fi OFF -> Instant Offline EEPROM Failover ACTIVE!");
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+// Optional DS3231 / DS1307 I2C RTC helpers (no extra library needed; uses Wire SDA=21/SCL=22)
+uint8_t bcdToDec(uint8_t val) { return (val / 16 * 10) + (val % 16); }
+uint8_t decToBcd(uint8_t val) { return (val / 10 * 16) + (val % 10); }
+
+int64_t civilDaysFromEpoch(int y, int m, int d) {
+  y -= m <= 2;
+  int era = (y >= 0 ? y : y - 399) / 400;
+  unsigned yoe = (unsigned)(y - era * 400);
+  unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return (int64_t)era * 146097 + (int64_t)doe - 719468;
+}
+
+bool probeAndLoadExternalRtc() {
+  Wire.beginTransmission(RTC_DS3231_ADDR);
+  if (Wire.endTransmission() != 0) {
+    hwRtcPresent = false;
+    return false;
+  }
+  hwRtcPresent = true;
+  Wire.beginTransmission(RTC_DS3231_ADDR);
+  Wire.write(0x00);
+  if (Wire.endTransmission() != 0) return false;
+  if (Wire.requestFrom((uint8_t)RTC_DS3231_ADDR, (uint8_t)7) < 7) return false;
+
+  int sec  = bcdToDec(Wire.read() & 0x7F);
+  int min  = bcdToDec(Wire.read() & 0x7F);
+  int hour = bcdToDec(Wire.read() & 0x3F);
+  Wire.read(); // day of week
+  int mday = bcdToDec(Wire.read() & 0x3F);
+  int mon  = bcdToDec(Wire.read() & 0x1F);
+  int year = 2000 + bcdToDec(Wire.read());
+
+  if (year < 2024 || mon < 1 || mon > 12 || mday < 1 || mday > 31) return false;
+  int64_t days = civilDaysFromEpoch(year, mon, mday);
+  time_t localEpoch = (time_t)(days * 86400LL + hour * 3600LL + min * 60LL + sec);
+  time_t utcEpoch = localEpoch - ((time_t)timezoneOffsetMin * 60L);
+  if (utcEpoch >= 1700000000L) {
+    struct timeval tv = { .tv_sec = utcEpoch, .tv_usec = 0 };
+    settimeofday(&tv, NULL);
+    ntpTimeSynced = true;
+    Serial.println("[HW RTC] DS3231/DS1307 clock loaded cleanly offline!");
+    return true;
+  }
+  return false;
+}
+
+void writeTimeToExternalRtc(time_t utcEpoch) {
+  if (!hwRtcPresent || utcEpoch < 1700000000L) return;
+  time_t localEpoch = utcEpoch + ((time_t)timezoneOffsetMin * 60L);
+  struct tm t;
+  gmtime_r(&localEpoch, &t);
+  Wire.beginTransmission(RTC_DS3231_ADDR);
+  Wire.write(0x00);
+  Wire.write(decToBcd((uint8_t)t.tm_sec));
+  Wire.write(decToBcd((uint8_t)t.tm_min));
+  Wire.write(decToBcd((uint8_t)t.tm_hour));
+  Wire.write(decToBcd((uint8_t)(t.tm_wday + 1)));
+  Wire.write(decToBcd((uint8_t)t.tm_mday));
+  Wire.write(decToBcd((uint8_t)(t.tm_mon + 1)));
+  Wire.write(decToBcd((uint8_t)((t.tm_year + 1900) - 2000)));
+  Wire.endTransmission();
+}
+
+void applyTimezoneEnv() {
+  long offSec = (long)timezoneOffsetMin * 60L;
+  int absMin = abs(timezoneOffsetMin);
+  int hh = absMin / 60;
+  int mm = absMin % 60;
+  char tzStr[20];
+  // POSIX TZ sign is inverted: UTC+2 -> "UTC-2:00"
+  snprintf(tzStr, sizeof(tzStr), "UTC%c%d:%02d", (offSec >= 0 ? '-' : '+'), hh, mm);
+  setenv("TZ", tzStr, 1);
+  tzset();
+}
+
+// Core 0 ONLY (NVS Flash writes stay strictly off Core 1)
+void saveNvsClockCheckpoint(time_t nowEpoch) {
+  if (nowEpoch < 1700000000L) return;
+  preferences.putLong64("lastEpoch", (int64_t)nowEpoch);
+  lastNvsClockSaveMs = millis();
+}
+
+void restoreClockOfflineFallback() {
+  applyTimezoneEnv();
+  netClockVerified = false;
+  if (probeAndLoadExternalRtc()) {
+    ntpTimeSynced = true;
+    return;
+  }
+  if (rtcClockMagic == 0xBC202601UL && rtcLastEpoch >= 1700000000L) {
+    struct timeval tv = { .tv_sec = rtcLastEpoch, .tv_usec = 0 };
+    settimeofday(&tv, NULL);
+    Serial.println("[RTC RAM] Provisional clock restored (will sync exact time online).");
+    return;
+  }
+  int64_t savedEp = preferences.getLong64("lastEpoch", 0);
+  if (savedEp >= 1700000000LL) {
+    struct timeval tv = { .tv_sec = (time_t)savedEp, .tv_usec = 0 };
+    settimeofday(&tv, NULL);
+    Serial.println("[NVS CLOCK] Provisional clock restored offline (will auto-correct online).");
+  }
+}
 
 String getEsp32ChipId() {
   uint64_t mac = ESP.getEfuseMac();
@@ -5939,11 +7802,651 @@ String normalizeSchoolKey(const String& name) {
 
 bool isValidRelayPin(int pin) {
   if (pin < 0 || pin > 39) return false;
-  if (pin >= 6 && pin <= 11) return false;   // Flash pins
-  if (pin >= 34 && pin <= 39) return false;  // Input-only GPIOs
-  if (pin == 1 || pin == 3) return false;    // UART Serial pins
-  if (pin == 20 || pin == 24) return false;  // Reserved pins
+  if (pin >= 6 && pin <= 11) return false;
+  if (pin >= 34 && pin <= 39) return false;
+  if (pin == 1 || pin == 3) return false;
+  if (pin == 20 || pin == 24) return false;
+  if (pin == BTN1_MANUAL_PIN || pin == BTN2_UP_PIN || pin == BTN3_DOWN_PIN) return false;
+  if (pin == LED_GREEN_PIN || pin == LED_RED_PIN) return false;
+  if (pin == LCD_SDA_PIN || pin == LCD_SCL_PIN) return false;
+  if (KEYPAD_ENABLED) {
+    for (int i = 0; i < 4; i++) {
+      if (pin == KEYPAD_ROW_PINS[i] || pin == KEYPAD_COL_PINS[i]) return false;
+    }
+  }
   return true;
+}
+
+String padLcdLine(String text) {
+  if (text.length() > 16) text = text.substring(0, 16);
+  while (text.length() < 16) text += ' ';
+  return text;
+}
+
+// Core 1 ONLY
+void writeLcdLines(const String& l0, const String& l1) {
+  String p0 = padLcdLine(l0);
+  String p1 = padLcdLine(l1);
+  if (p0 != lastLcdLine0) {
+    lcd.setCursor(0, 0);
+    lcd.print(p0);
+    lastLcdLine0 = p0;
+  }
+  if (p1 != lastLcdLine1) {
+    lcd.setCursor(0, 1);
+    lcd.print(p1);
+    lastLcdLine1 = p1;
+  }
+}
+
+// Core 1 ONLY
+void showLcdNotice(const String& l0, const String& l1, unsigned long durationMs = 1800) {
+  lcdNoticeLine0 = l0;
+  lcdNoticeLine1 = l1;
+  lcdNoticeUntilMs = millis() + durationMs;
+  writeLcdLines(l0, l1);
+}
+
+// Core 1 ONLY
+void updateStatusLeds() {
+  bool netOnline = !isNetworkOfflineNow();
+  lockState();
+  bool svcLockedNow = serviceLocked;
+  unlockState();
+  digitalWrite(LED_RED_PIN, netOnline ? HIGH : LOW);
+  digitalWrite(LED_GREEN_PIN, (!svcLockedNow && ringing) ? HIGH : LOW);
+}
+
+// Checks ALL NVS/Preferences activities (prefers active profile, falls back to any active slot so Studying/Exam never hides a running activity)
+void findCurrentAndNextSlotSnapshot(time_t nowEpoch, const char* dateBuf, const char* hmBuf, int wday,
+                                    const char* activeProf,
+                                    OfflineBellSlot* outCurSlot, bool* outHasCur,
+                                    OfflineBellSlot* outNextSlot, bool* outHasNext,
+                                    int* outTotalSlots) {
+  bool activeIsExam = isExamProfileStr(activeProf);
+  lockState();
+  *outTotalSlots = offlineSlotCount;
+  int bestProfCurIdx = -1;
+  int bestAnyCurIdx  = -1;
+
+  for (int i = 0; i < offlineSlotCount; i++) {
+    const OfflineBellSlot& s = offlineSlots[i];
+    if (!s.enabled) continue;
+
+    bool isCur = false;
+    if (isExamProfileStr(s.profile)) {
+      time_t startAt = scheduleDateTimeEpoch(
+        strlen(s.examStartDate) == 10 ? s.examStartDate : s.examDate, s.time);
+      time_t endAt = scheduleDateTimeEpoch(
+        strlen(s.examEndDate) == 10 ? s.examEndDate : s.examDate,
+        strlen(s.endTime) == 5 ? s.endTime : s.time);
+      isCur = startAt > 0 && endAt > startAt && nowEpoch >= startAt && nowEpoch <= endAt;
+    } else {
+      bool dayMatches = (s.dayMask & (1 << wday)) != 0;
+      if (!dayMatches) continue;
+      if (strlen(s.endTime) == 5 && strcmp(s.endTime, s.time) > 0) {
+        isCur = (strcmp(hmBuf, s.time) >= 0 && strcmp(hmBuf, s.endTime) < 0);
+      } else if (strlen(s.endTime) == 5 && strcmp(s.endTime, s.time) < 0) {
+        isCur = (strcmp(hmBuf, s.time) >= 0 || strcmp(hmBuf, s.endTime) < 0);
+      } else {
+        isCur = (strcmp(hmBuf, s.time) == 0);
+      }
+    }
+
+    if (isCur) {
+      if (isExamProfileStr(s.profile) == activeIsExam) {
+        if (bestProfCurIdx < 0 || strcmp(s.time, offlineSlots[bestProfCurIdx].time) >= 0) {
+          bestProfCurIdx = i;
+        }
+      }
+      if (bestAnyCurIdx < 0 || strcmp(s.time, offlineSlots[bestAnyCurIdx].time) >= 0) {
+        bestAnyCurIdx = i;
+      }
+    }
+  }
+
+  int chosenCur = (bestProfCurIdx >= 0) ? bestProfCurIdx : bestAnyCurIdx;
+  *outHasCur = (chosenCur >= 0);
+  if (chosenCur >= 0) *outCurSlot = offlineSlots[chosenCur];
+
+  // Look ahead today + next 7 days for NEXT upcoming activity
+  int chosenNext = -1;
+  for (int dayOffset = 0; dayOffset < 7 && chosenNext < 0; dayOffset++) {
+    time_t candEpoch = nowEpoch + ((time_t)dayOffset * 86400L);
+    struct tm ct;
+    localtime_r(&candEpoch, &ct);
+    char candDate[11];
+    snprintf(candDate, sizeof(candDate), "%04d-%02d-%02d", ct.tm_year + 1900, ct.tm_mon + 1, ct.tm_mday);
+
+    int bestProfNxt = -1;
+    int bestAnyNxt  = -1;
+    for (int i = 0; i < offlineSlotCount; i++) {
+      const OfflineBellSlot& s = offlineSlots[i];
+      if (!s.enabled || strlen(s.time) != 5) continue;
+      bool dayOk = isExamProfileStr(s.profile)
+        ? (strlen(s.examStartDate) == 10
+            ? strcmp(s.examStartDate, candDate) == 0
+            : strcmp(s.examDate, candDate) == 0)
+        : ((s.dayMask & (1 << ct.tm_wday)) != 0);
+      if (!dayOk) continue;
+      if (dayOffset == 0 && strcmp(s.time, hmBuf) <= 0) continue;
+
+      if (isExamProfileStr(s.profile) == activeIsExam) {
+        if (bestProfNxt < 0 || strcmp(s.time, offlineSlots[bestProfNxt].time) < 0) {
+          bestProfNxt = i;
+        }
+      }
+      if (bestAnyNxt < 0 || strcmp(s.time, offlineSlots[bestAnyNxt].time) < 0) {
+        bestAnyNxt = i;
+      }
+    }
+    chosenNext = (bestProfNxt >= 0) ? bestProfNxt : bestAnyNxt;
+  }
+
+  *outHasNext = (chosenNext >= 0);
+  if (chosenNext >= 0) *outNextSlot = offlineSlots[chosenNext];
+  unlockState();
+}
+
+// Non-blocking marquee keeping fixed prefix (e.g. "16:21 " or "NEX ") while scrolling long titles smoothly
+String fitOrScrollAfterPrefix(const String& prefix, const String& title, unsigned long nowMs, bool resetScroll = false) {
+  static String prevSource = "";
+  static int scrollOffset = 0;
+  static unsigned long lastStepMs = 0;
+
+  int winLen = 16 - (int)prefix.length();
+  if (winLen < 1) return prefix;
+
+  if (resetScroll || (int)title.length() <= winLen) {
+    if (resetScroll) {
+      prevSource = "";
+      scrollOffset = 0;
+      lastStepMs = nowMs;
+    }
+    return prefix + title;
+  }
+
+  String key = prefix + "|" + title;
+  if (key != prevSource) {
+    prevSource = key;
+    scrollOffset = 0;
+    lastStepMs = nowMs;
+  }
+
+  String padded = title + "   ";
+  int totalLen = padded.length();
+  if (nowMs - lastStepMs >= 350UL) {
+    lastStepMs = nowMs;
+    scrollOffset = (scrollOffset + 1) % totalLen;
+  }
+
+  String out = prefix;
+  for (int i = 0; i < winLen; i++) {
+    out += padded.charAt((scrollOffset + i) % totalLen);
+  }
+  return out;
+}
+
+bool isTimeInWindow(const char* hmBuf, const String& startStr, const String& endStr) {
+  if (startStr.length() != 5) return false;
+  if (endStr.length() != 5 || endStr == startStr) {
+    return (strcmp(hmBuf, startStr.c_str()) == 0);
+  }
+  if (endStr > startStr) {
+    return (strcmp(hmBuf, startStr.c_str()) >= 0 && strcmp(hmBuf, endStr.c_str()) < 0);
+  }
+  return (strcmp(hmBuf, startStr.c_str()) >= 0 || strcmp(hmBuf, endStr.c_str()) < 0);
+}
+
+// Core 1 ONLY — Classic V2.25 LCD Layout:
+// Row 0: "HH:MM:SS DAY  AU" (or !AU when offline)
+// Row 1: "HH:MM <Current Activity>" | "NEX <Next Activity>" | "HH:MM No Activ."
+void updateLcd(bool force = false) {
+  unsigned long nowMs = millis();
+  if (!force && (nowMs - lastLcdRefreshMs < 200)) return;
+  lastLcdRefreshMs = nowMs;
+
+  lockState();
+  int totalSlots = offlineSlotCount;
+  if (totalSlots <= 0) {
+    selectedSlotIdx = 0;
+  } else {
+    if (selectedSlotIdx < 0) selectedSlotIdx = totalSlots - 1;
+    if (selectedSlotIdx >= totalSlots) selectedSlotIdx = 0;
+  }
+  int curSelIdx = selectedSlotIdx;
+  OfflineBellSlot selCopy;
+  if (totalSlots > 0) selCopy = offlineSlots[curSelIdx];
+  String bellTitle   = currentBellTitle;
+  String activeProf  = cachedActiveProfile;
+  String liveCurTit  = liveCurrentActTitle;
+  String liveCurSt   = liveCurrentActStart;
+  String liveCurEnd  = liveCurrentActEnd;
+  String liveNxtTit  = liveNextActTitle;
+  String liveNxtTime = liveNextActTime;
+  String liveNxtDate = liveNextActDate;
+  bool isMan = espManualMode;
+  unlockState();
+
+  String bufSnap = "";
+  bool svcLockedSnap = false;
+  lockState();
+  bufSnap = keypadBuffer;
+  svcLockedSnap = serviceLocked;
+  unlockState();
+
+  static const char* DAY_SHORT[7] = {"SUN ", "MON ", "TUES", "WED ", "THUR", "FRI ", "SAT "};
+  time_t nowEpoch = time(nullptr);
+  bool hasClock = (nowEpoch >= 1700000000L);
+  bool netOff = isNetworkOfflineNow();
+  String modeTag = isMan ? "MN" : "AU";
+  char sepChar = netOff ? '!' : ' ';
+
+  char dateBuf[11] = "";
+  char hmBuf[6] = "";
+  char hmsBuf[9] = "";
+  String line0 = "";
+  String line1 = "";
+  int wday = 0;
+
+  if (hasClock) {
+    struct tm t;
+    localtime_r(&nowEpoch, &t);
+    wday = t.tm_wday;
+    snprintf(dateBuf, sizeof(dateBuf), "%04d-%02d-%02d", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
+    snprintf(hmBuf, sizeof(hmBuf), "%02d:%02d", t.tm_hour, t.tm_min);
+    snprintf(hmsBuf, sizeof(hmsBuf), "%02d:%02d:%02d", t.tm_hour, t.tm_min, t.tm_sec);
+    char l0Buf[17];
+    snprintf(l0Buf, sizeof(l0Buf), "%s %s%c%s", hmsBuf, DAY_SHORT[wday], sepChar, modeTag.c_str());
+    line0 = String(l0Buf);
+  } else {
+    line0 = "SYNC CLK ---" + String(sepChar) + modeTag;
+  }
+
+  if (svcLockedSnap) {
+    fitOrScrollAfterPrefix("", "", nowMs, true);
+    String lockL0 = hasClock ? (String(hmsBuf) + "  LOCKED") : String("===  LOCKED  ===");
+    writeLcdLines(lockL0, "SYSTEM LOCKED!  ");
+    return;
+  }
+
+  if (bufSnap.length() > 0) {
+    fitOrScrollAfterPrefix("", "", nowMs, true);
+    String stars = "";
+    for (size_t i = 0; i < bufSnap.length(); i++) stars += '*';
+    writeLcdLines("ENTER KEYPAD PIN", "PIN:" + stars + " #=OK *=DEL");
+    return;
+  }
+
+  if (!ringing && lcdNoticeUntilMs > 0 && (int32_t)(nowMs - lcdNoticeUntilMs) < 0) {
+    fitOrScrollAfterPrefix("", "", nowMs, true);
+    writeLcdLines(lcdNoticeLine0, lcdNoticeLine1);
+    return;
+  }
+
+  if (ringing) {
+    if (examRingActive) {
+      line0 = (hasClock ? String(hmsBuf) : String("EXAM    ")) + " EXM " + String(examBeepStep) + "/3";
+    }
+    line1 = fitOrScrollAfterPrefix("RING:", (bellTitle.length() > 0 ? bellTitle : String("School Bell")), nowMs, false);
+    writeLcdLines(line0, line1);
+    return;
+  }
+
+  bool browsing = (totalSlots > 0) && (lastBrowseAtMs > 0) && (nowMs - lastBrowseAtMs < 8000UL);
+  if (browsing) {
+    fitOrScrollAfterPrefix("", "", nowMs, true);
+    String profTag = isExamProfileStr(selCopy.profile) ? "EXM" : "STD";
+    char hdr[17];
+    snprintf(hdr, sizeof(hdr), "SEL %02d/%02d [%s]", curSelIdx + 1, totalSlots, profTag.c_str());
+    line0 = String(hdr);
+    line1 = (selCopy.enabled ? String("") : String("*")) + String(selCopy.time) + " " + String(selCopy.title);
+    writeLcdLines(line0, line1);
+    return;
+  }
+
+  if (isMan) {
+    fitOrScrollAfterPrefix("", "", nowMs, true);
+    line1 = "MANUAL: Press B1";
+  } else if (!hasClock) {
+    fitOrScrollAfterPrefix("", "", nowMs, true);
+    line1 = "Waiting for Time";
+  } else {
+    OfflineBellSlot curSlot;
+    OfflineBellSlot nxtSlot;
+    bool hasCur = false;
+    bool hasNxt = false;
+    int dummyTotal = 0;
+    if (totalSlots > 0) {
+      findCurrentAndNextSlotSnapshot(nowEpoch, dateBuf, hmBuf, wday, activeProf.c_str(),
+                                     &curSlot, &hasCur, &nxtSlot, &hasNxt, &dummyTotal);
+    }
+
+    bool liveCurValid = !netOff && liveCurTit.length() > 0 &&
+                        (liveCurSt.length() != 5 || isTimeInWindow(hmBuf, liveCurSt, liveCurEnd));
+    bool liveNxtValid = !netOff && liveNxtTit.length() > 0 &&
+                        (liveNxtDate.length() != 10 || liveNxtDate > String(dateBuf) ||
+                         (liveNxtDate == String(dateBuf) && liveNxtTime > String(hmBuf)));
+
+    String diagLine1 = "";
+    if (hasCur) {
+      line1 = fitOrScrollAfterPrefix(String(hmBuf) + " ", String(curSlot.title), nowMs, false);
+      diagLine1 = String(hmBuf) + " " + String(curSlot.title);
+    } else if (liveCurValid) {
+      line1 = fitOrScrollAfterPrefix(String(hmBuf) + " ", liveCurTit, nowMs, false);
+      diagLine1 = String(hmBuf) + " " + liveCurTit;
+    } else if (hasNxt) {
+      line1 = fitOrScrollAfterPrefix("NEX ", String(nxtSlot.title), nowMs, false);
+      diagLine1 = "NEX " + String(nxtSlot.title);
+    } else if (liveNxtValid) {
+      line1 = fitOrScrollAfterPrefix("NEX ", liveNxtTit, nowMs, false);
+      diagLine1 = "NEX " + liveNxtTit;
+    } else {
+      fitOrScrollAfterPrefix("", "", nowMs, true);
+      line1 = String(hmBuf) + (totalSlots == 0 ? " No SavedAct" : " No Activ.");
+      diagLine1 = line1;
+    }
+
+    static String lastDiagRaw = "";
+    static unsigned long lastDiagMs = 0;
+    if (diagLine1 != lastDiagRaw || (nowMs - lastDiagMs >= 20000UL)) {
+      lastDiagRaw = diagLine1;
+      lastDiagMs = nowMs;
+      Serial.println("[LCD] " + String(hmBuf) + " (" + String(DAY_SHORT[wday]) + ") | NetClk=" +
+                     String(netClockVerified ? "OK" : "EST") + " | Prof=" + activeProf +
+                     " | Slots=" + String(totalSlots) +
+                     " | EepCur=" + (hasCur ? String(curSlot.title) : String("none")) +
+                     " | LiveCur=" + (liveCurValid ? liveCurTit : String("none")) +
+                     " | Nxt=" + (hasNxt ? String(nxtSlot.title) : (liveNxtValid ? liveNxtTit : String("none"))) +
+                     " -> " + diagLine1);
+    }
+  }
+
+  writeLcdLines(line0, line1);
+}
+
+// Native 4x4 Matrix Keypad (zero third-party library required, safe hi-Z idle rows)
+void initializeHardwareKeypad() {
+  if (!KEYPAD_ENABLED) return;
+  for (int r = 0; r < 4; r++) {
+    pinMode(KEYPAD_ROW_PINS[r], INPUT_PULLUP);
+  }
+  for (int c = 0; c < 4; c++) {
+    pinMode(KEYPAD_COL_PINS[c], INPUT_PULLUP);
+  }
+}
+
+char scanKeypadRawChar() {
+  if (!KEYPAD_ENABLED) return '\\0';
+  char detected = '\\0';
+  for (int r = 0; r < 4; r++) {
+    pinMode(KEYPAD_ROW_PINS[r], OUTPUT);
+    digitalWrite(KEYPAD_ROW_PINS[r], LOW);
+    delayMicroseconds(12);
+    for (int c = 0; c < 4; c++) {
+      if (digitalRead(KEYPAD_COL_PINS[c]) == LOW) {
+        detected = KEYPAD_MAP[r][c];
+        break;
+      }
+    }
+    pinMode(KEYPAD_ROW_PINS[r], INPUT_PULLUP);
+    if (detected != '\\0') break;
+  }
+  return detected;
+}
+
+String computeSha256Hex(const String& input) {
+  byte hashOut[32];
+  mbedtls_md_context_t ctx;
+  mbedtls_md_init(&ctx);
+  mbedtls_md_setup(&ctx, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 0);
+  mbedtls_md_starts(&ctx);
+  mbedtls_md_update(&ctx, (const unsigned char*)input.c_str(), input.length());
+  mbedtls_md_finish(&ctx, hashOut);
+  mbedtls_md_free(&ctx);
+  char hexBuf[65];
+  for (int i = 0; i < 32; i++) {
+    snprintf(hexBuf + (i * 2), 3, "%02x", hashOut[i]);
+  }
+  hexBuf[64] = '\\0';
+  return String(hexBuf);
+}
+
+bool verifyKeypadPinHash(const String& typedPin, const String& expectedHash, const String& schoolKey) {
+  if (expectedHash.length() != 64 || schoolKey.length() < 2) return false;
+  String actual = computeSha256Hex(typedPin + ":" + schoolKey);
+  if (actual.length() != 64) return false;
+  uint8_t diff = 0;
+  for (int i = 0; i < 64; i++) {
+    diff |= (uint8_t)(actual.charAt(i) ^ expectedHash.charAt(i));
+  }
+  return diff == 0;
+}
+
+bool isHardwareLockActiveNow() {
+  if (!KEYPAD_ENABLED) return false;
+  lockState();
+  bool active = keypadLockEnabled && (keypadPinHash.length() == 64);
+  unlockState();
+  return active;
+}
+
+bool isHardwareActionUnlockedNow() {
+  if (!isHardwareLockActiveNow()) return true;
+  lockState();
+  bool unlocked = keypadUnlocked;
+  unlockState();
+  return unlocked;
+}
+
+// Core 1 ONLY — polls 4x4 Matrix Keypad non-blockingly and manages Auto-Lock
+void pollHardwareKeypad() {
+  if (!KEYPAD_ENABLED) return;
+  unsigned long nowMs = millis();
+
+  lockState();
+  bool svcLockedPre = serviceLocked;
+  if (svcLockedPre) {
+    keypadBuffer = "";
+    keypadUnlocked = false;
+    keypadUnlockUntilMs = 0;
+    pendingKeypadNotice = 0;
+  }
+  unlockState();
+
+  static char lastRawKey = '\\0';
+  static char stableKey = '\\0';
+  static unsigned long keyDebounceMs = 0;
+  char raw = scanKeypadRawChar();
+  if (raw != lastRawKey) {
+    lastRawKey = raw;
+    keyDebounceMs = nowMs;
+  }
+
+  if (svcLockedPre) {
+    if ((nowMs - keyDebounceMs) >= 35 && raw != stableKey) {
+      stableKey = raw;
+      if (stableKey != '\\0') {
+        Serial.println("[BILLING LOCK] Keypad blocked: SYSTEM LOCKED.");
+        updateLcd(true);
+      }
+    }
+    return;
+  }
+
+  bool expiredLock = false;
+  int remoteNotice = 0;
+  int webModeNote = 0;
+  int autoSecSnap = 45;
+  lockState();
+  if (keypadUnlocked && keypadUnlockUntilMs > 0 && (int32_t)(nowMs - keypadUnlockUntilMs) >= 0) {
+    keypadUnlocked = false;
+    keypadUnlockUntilMs = 0;
+    expiredLock = true;
+    pendingSecurityReport = true;
+  }
+  if (pendingKeypadNotice != 0) {
+    remoteNotice = pendingKeypadNotice;
+    pendingKeypadNotice = 0;
+    autoSecSnap = keypadAutoLockSec;
+  }
+  if (pendingWebModeNotice != 0) {
+    webModeNote = pendingWebModeNotice;
+    pendingWebModeNotice = 0;
+  }
+  if (keypadBuffer.length() > 0 && keypadLastDigitMs > 0 && (nowMs - keypadLastDigitMs >= 15000UL)) {
+    keypadBuffer = "";
+    pendingLcdRefresh = true;
+  }
+  unlockState();
+
+  if (expiredLock) {
+    Serial.println("[KEYPAD] Session auto-locked (hardware protected).");
+    showLcdNotice("SYSTEM AUTO-LOCK", "PIN Required Now", 1800);
+  } else if (remoteNotice == 1) {
+    Serial.println("[WEB UNLOCK] Physical Button 1 enabled for " + String(autoSecSnap) + "s.");
+    showLcdNotice("WEB UNLOCKED!", "B1 Ready (" + String(autoSecSnap) + "s)", 2000);
+  } else if (remoteNotice == 2) {
+    Serial.println("[WEB LOCK] Physical Button 1 locked remotely.");
+    showLcdNotice("WEB LOCKED!", "PIN Required", 1800);
+  } else if (webModeNote == 1) {
+    showLcdNotice("WEB: MANUAL MODE", "B1/Web Manual OK", 1800);
+  } else if (webModeNote == 2) {
+    showLcdNotice("WEB: AUTO MODE", "Schedules Active", 1800);
+  }
+
+  if ((nowMs - keyDebounceMs) < 35) return;
+  if (raw == stableKey) return;
+  stableKey = raw;
+  if (stableKey == '\\0') return;
+
+  lockState();
+  bool svcLockedSnap = serviceLocked;
+  if (svcLockedSnap) keypadBuffer = "";
+  bool lockOn = keypadLockEnabled && (keypadPinHash.length() == 64);
+  String hashSnap = keypadPinHash;
+  String keySnap = activeSchoolKey;
+  int autoSec = keypadAutoLockSec;
+  bool wasUnlocked = keypadUnlocked;
+  unsigned long lockoutEnd = keypadLockoutUntilMs;
+  unlockState();
+
+  if (svcLockedSnap) {
+    updateLcd(true);
+    return;
+  }
+
+  if (!lockOn) {
+    if (stableKey == '#' || (stableKey >= '0' && stableKey <= '9')) {
+      showLcdNotice("KEYPAD LOCK OFF", "Set PIN+Lock Web", 1600);
+    }
+    return;
+  }
+
+  if (lockoutEnd > 0 && (int32_t)(nowMs - lockoutEnd) < 0) {
+    unsigned long remSec = (lockoutEnd - nowMs + 999UL) / 1000UL;
+    showLcdNotice("KEYPAD COOLDOWN", "Wait " + String(remSec) + "s...", 1500);
+    return;
+  }
+
+  if (stableKey >= '0' && stableKey <= '9') {
+    lockState();
+    if (keypadBuffer.length() < 8) {
+      keypadBuffer += stableKey;
+    }
+    keypadLastDigitMs = nowMs;
+    unlockState();
+    updateLcd(true);
+    return;
+  }
+
+  if (stableKey == '*') {
+    bool didBackspace = false;
+    bool didRelock = false;
+    lockState();
+    if (keypadBuffer.length() > 0) {
+      keypadBuffer.remove(keypadBuffer.length() - 1);
+      keypadLastDigitMs = nowMs;
+      didBackspace = true;
+    } else if (wasUnlocked) {
+      keypadUnlocked = false;
+      keypadUnlockUntilMs = 0;
+      pendingSecurityReport = true;
+      didRelock = true;
+    }
+    unlockState();
+    if (didRelock) {
+      Serial.println("[KEYPAD] System re-locked manually via * key.");
+      showLcdNotice("SYSTEM LOCKED!", "PIN Required", 1600);
+    } else if (didBackspace) {
+      updateLcd(true);
+    }
+    return;
+  }
+
+  if (stableKey == '#') {
+    String typed = "";
+    lockState();
+    typed = keypadBuffer;
+    keypadBuffer = "";
+    unlockState();
+
+    if (typed.length() < 4) {
+      showLcdNotice("MIN 4 DIGITS!", "Enter PIN + #", 1500);
+      return;
+    }
+
+    if (verifyKeypadPinHash(typed, hashSnap, keySnap)) {
+      lockState();
+      keypadUnlocked = true;
+      keypadWrongAttempts = 0;
+      keypadLockoutUntilMs = 0;
+      keypadUnlockUntilMs = nowMs + ((unsigned long)autoSec * 1000UL);
+      pendingSecurityReport = true;
+      unlockState();
+      Serial.println("[KEYPAD] Unlock OK! Hardware Button 1 ready for " + String(autoSec) + "s.");
+      showLcdNotice("SYSTEM UNLOCKED", "B1 Ready (" + String(autoSec) + "s)", 2000);
+    } else {
+      bool trippedCooldown = false;
+      lockState();
+      keypadWrongAttempts++;
+      if (keypadWrongAttempts >= 5) {
+        keypadLockoutUntilMs = nowMs + 30000UL;
+        keypadWrongAttempts = 0;
+        trippedCooldown = true;
+      }
+      unlockState();
+      Serial.println("[KEYPAD] Invalid password entered.");
+      if (trippedCooldown) {
+        showLcdNotice("TOO MANY TRIES", "Wait 30s Lockout", 2200);
+      } else {
+        showLcdNotice("WRONG PASSWORD!", "Try Again + #", 1800);
+      }
+    }
+  }
+}
+
+void initializeHardwareIndicators() {
+  pinMode(LED_GREEN_PIN, OUTPUT);
+  digitalWrite(LED_GREEN_PIN, LOW);
+  pinMode(LED_RED_PIN, OUTPUT);
+  digitalWrite(LED_RED_PIN, LOW);
+  pinMode(BTN1_MANUAL_PIN, INPUT_PULLUP);
+  pinMode(BTN2_UP_PIN, INPUT_PULLUP);
+  pinMode(BTN3_DOWN_PIN, INPUT_PULLUP);
+  initializeHardwareKeypad();
+  Wire.begin(LCD_SDA_PIN, LCD_SCL_PIN);
+  Wire.setClock(400000); // 400kHz Fast I2C keeps Core 1 LCD updates ultra-short
+  lcd.init();
+  lcd.backlight();
+  writeLcdLines("BellCraft V2.36", "2WayMode+LockOK");
+}
+
+void setRelayHardware(bool turnOn) {
+  int level = turnOn ? RELAY_ON : RELAY_OFF;
+  digitalWrite(activeRelayPin, level);
+  relayPulseOn = turnOn;
+  Serial.println("BELL STATUS: " + String(turnOn ? "ON" : "OFF") + " -> GPIO " + String(activeRelayPin) + " = " + String(level == LOW ? "LOW" : "HIGH"));
 }
 
 void initializeRelay() {
@@ -5951,125 +8454,334 @@ void initializeRelay() {
   pinMode(activeRelayPin, OUTPUT);
   digitalWrite(activeRelayPin, RELAY_OFF);
   ringing = false;
-  Serial.print("Relay initialized on GPIO: ");
-  Serial.println(activeRelayPin);
+  relayPulseOn = false;
+  examRingActive = false;
+  examBeepStep = 0;
+  Serial.println("Relay initialized on GPIO " + String(activeRelayPin) + " | Polarity: " + String(RELAY_ON == LOW ? "Active-LOW (ON=LOW)" : "Active-HIGH (ON=HIGH)"));
 }
 
-void setRelay(bool turnOn) {
-  digitalWrite(activeRelayPin, turnOn ? RELAY_ON : RELAY_OFF);
-  ringing = turnOn;
-  Serial.println(turnOn ? "BELL STATUS: ON" : "BELL STATUS: OFF");
+// Core 1 ONLY
+void stopBell() {
+  if (ringing || relayPulseOn || examRingActive) {
+    Serial.println("BELL STOPPED.");
+  }
+  ringing = false;
+  examRingActive = false;
+  examBeepStep = 0;
+  setRelayHardware(false);
+  updateStatusLeds();
+  updateLcd(true);
 }
 
-void updateRelayPin(int newPin) {
-  if (!isValidRelayPin(newPin) || newPin == activeRelayPin) return;
-  setRelay(false);
-  digitalWrite(newPin, RELAY_OFF);
-  pinMode(newPin, OUTPUT);
-  digitalWrite(newPin, RELAY_OFF);
-  activeRelayPin = newPin;
-  Serial.print("New relay GPIO: ");
-  Serial.println(activeRelayPin);
-}
-
-void connectWiFi() {
-  WiFi.mode(WIFI_STA);
-  WiFi.setSleep(false);
-  WiFi.setAutoReconnect(true);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  wifiStarted = true;
-  lastWifiRetryMs = millis();
-  Serial.println("Connecting to school WiFi...");
-}
-
-void maintainWiFi() {
-  if (WiFi.status() == WL_CONNECTED) {
-    WiFi.setSleep(false);
+// Instant 0ms manual click bell (Core 1 ONLY)
+void startManualButtonBell(int durationSec) {
+  if (serviceLocked) {
+    stopBell();
     return;
   }
-  if (!wifiStarted) { connectWiFi(); return; }
-  if (millis() - lastWifiRetryMs >= WIFI_RETRY_MS) {
-    lastWifiRetryMs = millis();
-    Serial.println("WiFi offline - Offline EEPROM Failover active.");
-    WiFi.setSleep(false);
-    WiFi.reconnect();
-  }
-}
-
-String getCurrentClockStamp() {
-  time_t nowEpoch = time(nullptr);
-  if (nowEpoch < 1700000000L) return "";
-  struct tm t;
-  localtime_r(&nowEpoch, &t);
-  char buf[20];
-  snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d",
-           t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min);
-  return String(buf);
-}
-
-void syncNtpClock(bool forceReconfig = false) {
-  if (WiFi.status() != WL_CONNECTED) return;
-  if (!ntpConfigured || forceReconfig) {
-    configTime((long)timezoneOffsetMin * 60L, 0, "pool.ntp.org", "time.google.com", "time.nist.gov");
-    ntpConfigured = true;
-    ntpSyncedLogged = false;
-    Serial.println("NTP clock sync configured (TZ offset min: " + String(timezoneOffsetMin) + ")");
-  }
-  if (!ntpSyncedLogged && time(nullptr) >= 1700000000L) {
-    ntpSyncedLogged = true;
-    Serial.println("Clock synced: " + getCurrentClockStamp());
-  }
+  if (durationSec < 1) durationSec = DEFAULT_DURATION_SEC;
+  if (durationSec > MAX_DURATION_SEC) durationSec = MAX_DURATION_SEC;
+  lockState();
+  currentBellTitle = "Manual Bell";
+  unlockState();
+  ringing = true;
+  examRingActive = false;
+  examBeepStep = 0;
+  setRelayHardware(true);
+  ringStopAtMs = millis() + ((unsigned long)durationSec * 1000UL);
+  Serial.println("[BUTTON 1 - MANUAL] BELL ACTIVATED (" + String(durationSec) + "s)");
+  updateStatusLeds();
+  updateLcd(true);
 }
 
 bool isDuplicateCommand(const String& commandId) {
-  return (commandId.length() > 0 && commandId == lastCommandId);
+  lockState();
+  bool dup = (commandId.length() > 0 && commandId == lastCommandId);
+  unlockState();
+  return dup;
 }
 
 void saveCommandId(const String& commandId) {
+  lockState();
   lastCommandId = commandId;
-  preferences.putString("lastCmd", commandId);
+  pendingSaveLastCmd = true; // Written to Flash asynchronously on Core 0 (zero Core 1 stall!)
+  unlockState();
 }
 
-void startBell(String commandId, int durationSec) {
+// Core 1 ONLY (for Automatic / Cloud / EEPROM schedule triggers)
+void startBell(String commandId, int durationSec, bool isExam = false, String bellTitle = "School Bell") {
+  if (serviceLocked) {
+    stopBell();
+    return;
+  }
   if (commandId.length() == 0 || isDuplicateCommand(commandId)) return;
   if (durationSec < 1) durationSec = DEFAULT_DURATION_SEC;
   if (durationSec > MAX_DURATION_SEC) durationSec = MAX_DURATION_SEC;
-  Serial.println("NEW BELL COMMAND: " + commandId + " (" + String(durationSec) + "s)");
   saveCommandId(commandId);
-  setRelay(true);
-  ringStopAtMs = millis() + ((unsigned long)durationSec * 1000UL);
-}
 
-void stopBell() {
-  if (ringing) {
-    Serial.println("BELL STOPPED.");
-    setRelay(false);
+  lockState();
+  currentBellTitle = bellTitle;
+  unlockState();
+
+  ringing = true;
+  if (isExam) {
+    Serial.println("NEW EXAM BELL (3x: 2s ON / 1s OFF): " + commandId);
+    examRingActive = true;
+    examBeepStep = 1;
+    setRelayHardware(true);
+    ringStopAtMs = millis() + EXAM_ON_MS;
+  } else {
+    Serial.println("NEW BELL COMMAND: " + commandId + " (" + String(durationSec) + "s)");
+    examRingActive = false;
+    examBeepStep = 0;
+    setRelayHardware(true);
+    ringStopAtMs = millis() + ((unsigned long)durationSec * 1000UL);
   }
+  updateStatusLeds();
+  updateLcd(true);
 }
 
+// Core 1 ONLY
 void checkRingDuration() {
-  if (ringing && (int32_t)(millis() - ringStopAtMs) >= 0) {
+  if (serviceLocked) {
+    if (ringing || relayPulseOn || examRingActive) stopBell();
+    return;
+  }
+  if (!ringing) return;
+  if ((int32_t)(millis() - ringStopAtMs) < 0) return;
+
+  if (examRingActive) {
+    if (relayPulseOn) {
+      setRelayHardware(false);
+      if (examBeepStep >= 3) {
+        Serial.println("Exam 3-beep sequence completed.");
+        stopBell();
+      } else {
+        ringStopAtMs = millis() + EXAM_OFF_MS;
+        updateLcd(true);
+      }
+    } else {
+      examBeepStep++;
+      setRelayHardware(true);
+      ringStopAtMs = millis() + EXAM_ON_MS;
+      updateLcd(true);
+    }
+  } else {
     Serial.println("Ring duration completed.");
     stopBell();
   }
 }
 
-void checkManualButton() {
-#if MANUAL_BTN_PIN >= 0
-  static int lastBtnState = HIGH;
-  static unsigned long lastDebounceMs = 0;
-  if (MANUAL_BTN_PIN == activeRelayPin) return;
-  int reading = digitalRead(MANUAL_BTN_PIN);
-  if (reading != lastBtnState && (millis() - lastDebounceMs) > 60) {
-    lastDebounceMs = millis();
-    lastBtnState = reading;
-    if (reading == LOW) {
-      String btnCmd = "btn-" + String(millis());
-      Serial.println("[MANUAL BUTTON] Local offline bell triggered!");
-      startBell(btnCmd, DEFAULT_DURATION_SEC);
+// Core 1 ONLY — executes every 5ms with ZERO network blocking!
+void checkHardwareButtons() {
+  unsigned long nowMs = millis();
+
+  static int b1LastStable = HIGH;
+  static int b1LastRead = HIGH;
+  static unsigned long b1DebounceMs = 0;
+  static bool b1Pressed = false;
+  static unsigned long b1PressStartMs = 0;
+  static bool b1HoldHandled = false;
+
+  int r1 = digitalRead(BTN1_MANUAL_PIN);
+  if (r1 != b1LastRead) { b1DebounceMs = nowMs; b1LastRead = r1; }
+  if ((nowMs - b1DebounceMs) >= BTN_DEBOUNCE_MS && r1 != b1LastStable) {
+    b1LastStable = r1;
+    if (b1LastStable == LOW) {
+      b1Pressed = true;
+      b1PressStartMs = nowMs;
+      b1HoldHandled = false;
+    } else if (b1Pressed) {
+      b1Pressed = false;
+      if (!b1HoldHandled) {
+        lockState();
+        bool svcLockedNow = serviceLocked;
+        unlockState();
+        if (svcLockedNow) {
+          Serial.println("[BILLING LOCK] Button 1 blocked: SYSTEM LOCKED.");
+          stopBell();
+          updateLcd(true);
+        } else if (!isHardwareActionUnlockedNow()) {
+          Serial.println("[KEYPAD LOCK] Button 1 blocked! Enter PIN + # on Keypad.");
+          showLcdNotice("HARDWARE LOCKED!", "Enter PIN + #", 1800);
+        } else {
+          lockState();
+          if (keypadUnlocked) keypadUnlockUntilMs = nowMs + ((unsigned long)keypadAutoLockSec * 1000UL);
+          unlockState();
+          if (espManualMode) {
+            if (ringing) {
+              Serial.println("[BUTTON 1] Manual Bell Stopped.");
+              stopBell();
+            } else {
+              startManualButtonBell(DEFAULT_DURATION_SEC);
+            }
+          } else {
+            Serial.println("[BUTTON 1] Ignored (AUTOMATIC mode). Hold 1s to switch to MANUAL.");
+            showLcdNotice("AUTO MODE ACTIVE", "Hold B1->Manual");
+          }
+        }
+      }
     }
   }
-#endif
+  if (b1Pressed && b1LastStable == LOW && !b1HoldHandled && (nowMs - b1PressStartMs >= BTN1_HOLD_MODE_MS)) {
+    b1HoldHandled = true;
+    lockState();
+    bool svcLockedNow = serviceLocked;
+    unlockState();
+    if (svcLockedNow) {
+      Serial.println("[BILLING LOCK] Mode switch blocked: SYSTEM LOCKED.");
+      stopBell();
+      updateLcd(true);
+    } else if (!isHardwareActionUnlockedNow()) {
+      Serial.println("[KEYPAD LOCK] Mode switch blocked! Enter PIN + # on Keypad.");
+      showLcdNotice("HARDWARE LOCKED!", "Enter PIN + #", 1800);
+    } else {
+      bool newMode = !espManualMode;
+      lockState();
+      espManualMode = newMode;
+      hwModeSeq++;
+      pendingHwModeActId = "esp-" + chipIdHex + "-" + String(hwModeSeq);
+      pendingSaveManMode = true; // Written to Flash asynchronously on Core 0
+      pendingSaveModeAct = true;
+      pendingHwModeReport = true;
+      pendingSecurityReport = true;
+      if (keypadUnlocked) keypadUnlockUntilMs = nowMs + ((unsigned long)keypadAutoLockSec * 1000UL);
+      pendingCloud.hasStart = false;
+      pendingCloud.hasStop = false;
+      unlockState();
+      stopBell();
+      if (newMode) {
+        Serial.println("[MODE] MANUAL MODE ON (Synced to Dashboard; Click B1 or Web Manual to ring)");
+        showLcdNotice("MANUAL MODE ON", "Click B1 to Ring");
+      } else {
+        Serial.println("[MODE] AUTOMATIC MODE ON (Synced to Dashboard; Web+EEPROM schedules ready)");
+        showLcdNotice("AUTO MODE ACTIVE", "Web+EEPROM Ready");
+      }
+    }
+  }
+
+  // Button 2 (GPIO 19): Select UP saved EEPROM activity
+  static int b2LastStable = HIGH;
+  static int b2LastRead = HIGH;
+  static unsigned long b2DebounceMs = 0;
+  static unsigned long b2NextRepeatMs = 0;
+  int r2 = digitalRead(BTN2_UP_PIN);
+  if (r2 != b2LastRead) { b2DebounceMs = nowMs; b2LastRead = r2; }
+  bool b2Fire = false;
+  if ((nowMs - b2DebounceMs) >= BTN_DEBOUNCE_MS && r2 != b2LastStable) {
+    b2LastStable = r2;
+    if (b2LastStable == LOW) {
+      b2Fire = true;
+      b2NextRepeatMs = nowMs + 450;
+    }
+  } else if (b2LastStable == LOW && nowMs >= b2NextRepeatMs) {
+    b2Fire = true;
+    b2NextRepeatMs = nowMs + 220;
+  }
+  if (b2Fire) {
+    lockState();
+    bool svcLockedNow = serviceLocked;
+    int cnt = offlineSlotCount;
+    String title = "";
+    if (!svcLockedNow && cnt > 0) {
+      selectedSlotIdx--;
+      if (selectedSlotIdx < 0) selectedSlotIdx = cnt - 1;
+      title = String(offlineSlots[selectedSlotIdx].title);
+    }
+    int sel = selectedSlotIdx;
+    unlockState();
+    if (svcLockedNow) {
+      Serial.println("[BILLING LOCK] Button 2 blocked: SYSTEM LOCKED.");
+      updateLcd(true);
+    } else if (cnt > 0) {
+      lastBrowseAtMs = nowMs;
+      lcdNoticeUntilMs = 0;
+      Serial.println("[BUTTON 2 - UP] Slot " + String(sel + 1) + "/" + String(cnt) + ": " + title);
+      updateLcd(true);
+    }
+  }
+
+  // Button 3 (GPIO 13): Select DOWN saved EEPROM activity
+  static int b3LastStable = HIGH;
+  static int b3LastRead = HIGH;
+  static unsigned long b3DebounceMs = 0;
+  static unsigned long b3NextRepeatMs = 0;
+  int r3 = digitalRead(BTN3_DOWN_PIN);
+  if (r3 != b3LastRead) { b3DebounceMs = nowMs; b3LastRead = r3; }
+  bool b3Fire = false;
+  if ((nowMs - b3DebounceMs) >= BTN_DEBOUNCE_MS && r3 != b3LastStable) {
+    b3LastStable = r3;
+    if (b3LastStable == LOW) {
+      b3Fire = true;
+      b3NextRepeatMs = nowMs + 450;
+    }
+  } else if (b3LastStable == LOW && nowMs >= b3NextRepeatMs) {
+    b3Fire = true;
+    b3NextRepeatMs = nowMs + 220;
+  }
+  if (b3Fire) {
+    lockState();
+    bool svcLockedNow = serviceLocked;
+    int cnt = offlineSlotCount;
+    String title = "";
+    if (!svcLockedNow && cnt > 0) {
+      selectedSlotIdx++;
+      if (selectedSlotIdx >= cnt) selectedSlotIdx = 0;
+      title = String(offlineSlots[selectedSlotIdx].title);
+    }
+    int sel = selectedSlotIdx;
+    unlockState();
+    if (svcLockedNow) {
+      Serial.println("[BILLING LOCK] Button 3 blocked: SYSTEM LOCKED.");
+      updateLcd(true);
+    } else if (cnt > 0) {
+      lastBrowseAtMs = nowMs;
+      lcdNoticeUntilMs = 0;
+      Serial.println("[BUTTON 3 - DOWN] Slot " + String(sel + 1) + "/" + String(cnt) + ": " + title);
+      updateLcd(true);
+    }
+  }
+}
+
+// Core 1 ONLY
+void applyPendingCloudCommands() {
+  PendingCloudAction act = {false, false, false, false, 5, "", ""};
+  bool doLcd = false;
+  bool manualNow = false;
+  bool svcLockedNow = false;
+
+  lockState();
+  manualNow = espManualMode;
+  svcLockedNow = serviceLocked;
+  if (pendingCloud.hasStop || pendingCloud.hasStart) {
+    act = pendingCloud;
+    pendingCloud.hasStart = false;
+    pendingCloud.hasStop = false;
+    pendingCloud.isManualOrTest = false;
+  }
+  if (pendingLcdRefresh) {
+    pendingLcdRefresh = false;
+    doLcd = true;
+  }
+  unlockState();
+
+  if (svcLockedNow) {
+    if (ringing || relayPulseOn || examRingActive) {
+      stopBell();
+    } else if (doLcd) {
+      updateLcd(true);
+    }
+    return;
+  }
+
+  if (act.hasStop) {
+    stopBell();
+  } else if (act.hasStart && (act.isManualOrTest || !manualNow)) {
+    startBell(act.commandId, act.durationSec, act.isExam, act.title);
+  }
+  if (doLcd) {
+    updateLcd(true);
+  }
 }
 
 String sanitizeJsonText(String s) {
@@ -6081,7 +8793,8 @@ String sanitizeJsonText(String s) {
 }
 
 void printOfflineSlots() {
-  Serial.println("--- EEPROM/NVS ACTIVITIES (" + String(offlineSlotCount) + ") [Profile: " + cachedActiveProfile + " | Auto: " + String(offlineAutoRing ? "ON" : "OFF") + " | EEPROM: " + String(nvsVerified ? "VERIFIED" : "RAM") + "] ---");
+  lockState();
+  Serial.println("--- EEPROM/NVS ACTIVITIES (" + String(offlineSlotCount) + ") [Profile: " + cachedActiveProfile + " | Mode: " + String(espManualMode ? "MANUAL" : "AUTOMATIC") + " | AutoRing: " + String(offlineAutoRing ? "ON" : "OFF") + " | EEPROM: " + String(nvsVerified ? "VERIFIED" : "RAM") + "] ---");
   static const char* DAY_NAMES[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
   for (int i = 0; i < offlineSlotCount; i++) {
     const OfflineBellSlot& s = offlineSlots[i];
@@ -6102,29 +8815,31 @@ void printOfflineSlots() {
     Serial.println("  " + String(i + 1) + ". [" + String(s.profile) + "] " + String(s.title) + " | " + String(s.time) + "-" + String(s.endTime) + " | " + whenStr + " | " + String(s.enabled ? "ON" : "PAUSED"));
   }
   Serial.println("------------------------------------------------------------");
+  unlockState();
 }
 
-bool saveOfflineSlotsToNvs() {
-  preferences.putInt("slotCnt", offlineSlotCount);
-  int chunks = (offlineSlotCount + NVS_CHUNK_SLOTS - 1) / NVS_CHUNK_SLOTS;
+// Core 0 ONLY: writes offline slots to NVS Flash WITHOUT holding sysMutex
+bool saveOfflineSlotsToNvsCore0(const OfflineBellSlot* slots, int count) {
+  preferences.putInt("slotCnt", count);
+  int chunks = (count + NVS_CHUNK_SLOTS - 1) / NVS_CHUNK_SLOTS;
   bool allOk = true;
   for (int c = 0; c < chunks; c++) {
     int startIdx = c * NVS_CHUNK_SLOTS;
-    int cnt = offlineSlotCount - startIdx;
+    int cnt = count - startIdx;
     if (cnt > NVS_CHUNK_SLOTS) cnt = NVS_CHUNK_SLOTS;
     size_t byteLen = (size_t)cnt * sizeof(OfflineBellSlot);
     String key = "slots" + String(c);
-    size_t written = preferences.putBytes(key.c_str(), &offlineSlots[startIdx], byteLen);
+    size_t written = preferences.putBytes(key.c_str(), &slots[startIdx], byteLen);
     if (written != byteLen) allOk = false;
   }
   int verifyCnt = preferences.getInt("slotCnt", -1);
-  if (verifyCnt != offlineSlotCount) allOk = false;
+  if (verifyCnt != count) allOk = false;
   preferences.putBool("nvsOk", allOk);
-  nvsVerified = allOk;
   return allOk;
 }
 
 void loadOfflineSlotsFromNvs() {
+  lockState();
   offlineSlotCount = 0;
   int storedCnt = preferences.getInt("slotCnt", 0);
   if (storedCnt < 0) storedCnt = 0;
@@ -6146,9 +8861,12 @@ void loadOfflineSlotsFromNvs() {
   }
   offlineSlotCount = storedCnt;
   nvsVerified = readOk;
+  unlockState();
 }
 
-String buildSyncedSummaryFromSlots() {
+String buildSyncedSummarySnapshot(int* outCount) {
+  lockState();
+  *outCount = offlineSlotCount;
   String summary = "";
   int limit = offlineSlotCount > 8 ? 8 : offlineSlotCount;
   for (int i = 0; i < limit; i++) {
@@ -6158,64 +8876,410 @@ String buildSyncedSummaryFromSlots() {
   if (offlineSlotCount > 8) {
     summary += ", +" + String(offlineSlotCount - 8) + " more";
   }
-  return offlineSlotCount == 0 ? String("None") : summary;
+  String res = (offlineSlotCount == 0) ? String("None") : summary;
+  unlockState();
+  return res;
 }
 
-// Close persistent poll TLS socket before opening any secondary HTTPS client (single-TLS heap rule)
+// Core 0 ONLY
 void closePollSocket() {
   pollHttp.end();
   lastPollUrl = "";
   lastTlsRefreshMs = 0;
 }
 
-void sendCommandAck(const String& cmdId) {
-  if (WiFi.status() != WL_CONNECTED || chipIdHex.length() < 4 || cmdId.length() == 0) return;
+void closeDeviceSocket() {
+  deviceHttp.end();
+}
+
+String getCurrentClockStamp() {
+  time_t nowEpoch = time(nullptr);
+  if (nowEpoch < 1700000000L) return "";
+  struct tm t;
+  localtime_r(&nowEpoch, &t);
+  char buf[20];
+  snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d",
+           t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min);
+  return String(buf);
+}
+
+bool parseHttpDateHeaderToEpoch(const String& hdr, time_t* outUtc) {
+  if (hdr.length() < 20 || !outUtc) return false;
+  char monStr[8] = "";
+  int day = 0, year = 0, hh = 0, mm = 0, ss = 0;
+  if (sscanf(hdr.c_str(), "%*[^,], %d %3s %d %d:%d:%d", &day, monStr, &year, &hh, &mm, &ss) != 6) {
+    return false;
+  }
+  static const char* MONTHS[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+  int mon = 0;
+  for (int i = 0; i < 12; i++) {
+    if (strncasecmp(monStr, MONTHS[i], 3) == 0) {
+      mon = i + 1;
+      break;
+    }
+  }
+  if (mon < 1 || year < 2024 || day < 1 || day > 31 || hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59) {
+    return false;
+  }
+  int64_t days = civilDaysFromEpoch(year, mon, day);
+  time_t utcEp = (time_t)(days * 86400LL + (int64_t)hh * 3600LL + (int64_t)mm * 60LL + (int64_t)ss);
+  if (utcEp < 1700000000L) return false;
+  *outUtc = utcEp;
+  return true;
+}
+
+// Core 0 ONLY: applies exact verified UTC epoch if unverified or drifted >3s
+void applyVerifiedServerEpoch(time_t serverUtc, const char* sourceTag) {
+  if (serverUtc < 1700000000L) return;
+  time_t curUtc = time(nullptr);
+  long diff = (long)(serverUtc - curUtc);
+  if (diff < 0) diff = -diff;
+  if (!netClockVerified || curUtc < 1700000000L || diff > 3L) {
+    struct timeval tv = { .tv_sec = serverUtc, .tv_usec = 0 };
+    settimeofday(&tv, NULL);
+    applyTimezoneEnv();
+    netClockVerified = true;
+    ntpTimeSynced = true;
+    pendingRtcWrite = true;
+    pendingLcdRefresh = true;
+    saveNvsClockCheckpoint(serverUtc);
+    WiFi.setSleep(true);
+    Serial.println("[CLOCK SYNC] Exact time via " + String(sourceTag) + ": " + getCurrentClockStamp() + " (TZ=" + String(timezoneOffsetMin) + "m)");
+  }
+}
+
+// Core 0 ONLY: sets exact UTC epoch from HTTPS server Date header (works even when NTP UDP 123 is blocked!)
+void syncClockFromHttpDate(const String& dateHdr) {
+  time_t serverUtc = 0;
+  if (!parseHttpDateHeaderToEpoch(dateHdr, &serverUtc)) return;
+  applyVerifiedServerEpoch(serverUtc, "HTTPS Date");
+}
+
+// Core 0 ONLY: parses {"lastSeenMs": <epochMs>} returned by Firebase RTDB {.sv:"timestamp"} PATCH
+void syncClockFromRtdbServerTsJson(const String& jsonResp) {
+  if (jsonResp.length() < 12) return;
+  DynamicJsonDocument tsDoc(256);
+  if (deserializeJson(tsDoc, jsonResp)) return;
+  double ms = tsDoc["lastSeenMs"] | 0.0;
+  if (ms >= 1700000000000.0) {
+    time_t serverUtc = (time_t)(ms / 1000.0);
+    applyVerifiedServerEpoch(serverUtc, "RTDB ServerTS");
+  }
+}
+
+void syncNtpClock(bool forceReconfig = false) {
+  if (!wifiLinkUp || WiFi.status() != WL_CONNECTED) return;
+  if (!ntpConfigured || forceReconfig) {
+    if (!netClockVerified) WiFi.setSleep(false);
+    configTime(0, 0, "pool.ntp.org", "time.google.com", "time.nist.gov");
+    applyTimezoneEnv();
+    ntpConfigured = true;
+    ntpSyncedLogged = false;
+    Serial.println("NTP clock sync configured (TZ offset min: " + String(timezoneOffsetMin) + ")");
+  }
+}
+
+bool isConfiguredWifiEntry(int idx) {
+  if (idx < 0 || idx >= WIFI_NETWORK_COUNT) return false;
+  const char* s = WIFI_NETWORKS[idx].ssid;
+  if (!s || strlen(s) == 0) return false;
+  if (strncmp(s, "SCHOOL_WIFI_", 12) == 0 && strcmp(s, "SCHOOL_WIFI_NAME") != 0) return false;
+  return true;
+}
+
+int findConfiguredWifiIndexBySsid(const String& foundSsid) {
+  for (int i = 0; i < WIFI_NETWORK_COUNT; i++) {
+    if (!isConfiguredWifiEntry(i)) continue;
+    if (foundSsid == String(WIFI_NETWORKS[i].ssid)) return i;
+  }
+  return -1;
+}
+
+void beginWifiAttempt(int credIdx, const uint8_t* bssid, int32_t channel, int32_t rssi, const char* reasonTag) {
+  if (!isConfiguredWifiEntry(credIdx)) return;
   closePollSocket();
-  HTTPClient ackCmdHttp;
+  closeDeviceSocket();
+  if (WiFi.status() == WL_CONNECTED) {
+    WiFi.disconnect(false, false);
+    delay(40);
+  }
+  WiFi.setTxPower(WIFI_POWER_17dBm);
+  WiFi.setSleep(false); // Full RF speed while associating & establishing TLS
+  WiFi.setAutoReconnect(true);
+  activeWifiIdx = credIdx;
+  wifiAttemptStartedMs = millis();
+
+  if (bssid != NULL && channel > 0) {
+    WiFi.begin(WIFI_NETWORKS[credIdx].ssid, WIFI_NETWORKS[credIdx].pass, channel, bssid, true);
+    Serial.println("[WIFI " + String(reasonTag) + "] Connecting strongest AP: " + String(WIFI_NETWORKS[credIdx].ssid) +
+                   " (RSSI=" + String(rssi) + " dBm, CH=" + String(channel) + ")");
+  } else {
+    WiFi.begin(WIFI_NETWORKS[credIdx].ssid, WIFI_NETWORKS[credIdx].pass);
+    Serial.println("[WIFI " + String(reasonTag) + "] Trying Wi-Fi #" + String(credIdx + 1) + ": " + String(WIFI_NETWORKS[credIdx].ssid));
+  }
+}
+
+// Evaluates scan results & connects ONLY if disconnected OR a clearly stronger AP (+8 dBm) is found
+bool applyBestFromWifiScanResults(int scanCount, bool forceConnectIfDisconnected) {
+  unsigned long nowMs = millis();
+  int bestCredIdx = -1;
+  int bestScanIdx = -1;
+  int32_t bestRssi = -999;
+
+  for (int s = 0; s < scanCount; s++) {
+    int credIdx = findConfiguredWifiIndexBySsid(WiFi.SSID(s));
+    if (credIdx < 0) continue;
+    if (credIdx < 8 && wifiFailedUntilMs[credIdx] > 0 && (int32_t)(nowMs - wifiFailedUntilMs[credIdx]) < 0) {
+      continue;
+    }
+    int32_t rssi = WiFi.RSSI(s);
+    if (rssi > bestRssi) {
+      bestRssi = rssi;
+      bestCredIdx = credIdx;
+      bestScanIdx = s;
+    }
+  }
+
+  // If all visible configured APs are in temporary failure cooldown, pick highest RSSI anyway
+  if (bestCredIdx < 0 && forceConnectIfDisconnected) {
+    for (int s = 0; s < scanCount; s++) {
+      int credIdx = findConfiguredWifiIndexBySsid(WiFi.SSID(s));
+      if (credIdx < 0) continue;
+      int32_t rssi = WiFi.RSSI(s);
+      if (rssi > bestRssi) {
+        bestRssi = rssi;
+        bestCredIdx = credIdx;
+        bestScanIdx = s;
+      }
+    }
+  }
+
+  if (bestCredIdx < 0 || bestScanIdx < 0) {
+    WiFi.scanDelete();
+    return false;
+  }
+
+  // Read BSSID + channel BEFORE WiFi.scanDelete() frees scan memory!
+  uint8_t bssidCopy[6];
+  bool hasBssid = false;
+  int32_t bestCh = WiFi.channel(bestScanIdx);
+  const uint8_t* rawBssid = WiFi.BSSID(bestScanIdx);
+  if (rawBssid) {
+    memcpy(bssidCopy, rawBssid, 6);
+    hasBssid = true;
+  }
+  WiFi.scanDelete();
+
+  if (forceConnectIfDisconnected) {
+    beginWifiAttempt(bestCredIdx, hasBssid ? bssidCopy : NULL, bestCh, bestRssi, "STRONGEST");
+    return true;
+  }
+
+  // Already connected: switch if weak signal (<= -76 dBm) & stronger AP (+8 dBm) OR current AP lost internet
+  int32_t curRssi = WiFi.RSSI();
+  String curSsid = WiFi.SSID();
+  bool currentNoInternet = (consecutivePollFails >= OFFLINE_FAIL_THRESHOLD);
+  bool candidateIsDifferent = (String(WIFI_NETWORKS[bestCredIdx].ssid) != curSsid) || (bestRssi >= curRssi + 10);
+  bool strongerSignalSwitch = (curRssi <= -76) && (bestRssi >= -75) && (bestRssi >= curRssi + 8);
+  bool failedHttpSwitch = currentNoInternet && (String(WIFI_NETWORKS[bestCredIdx].ssid) != curSsid) && (bestRssi >= -78);
+
+  if (candidateIsDifferent && (strongerSignalSwitch || failedHttpSwitch)) {
+    if (failedHttpSwitch && activeWifiIdx >= 0 && activeWifiIdx < 8) {
+      wifiFailedUntilMs[activeWifiIdx] = nowMs + 60000UL;
+    }
+    lastWifiRoamAtMs = nowMs;
+    Serial.println("[WIFI ROAM] Switching '" + curSsid + "' (" + String(curRssi) + " dBm) -> '" +
+                   String(WIFI_NETWORKS[bestCredIdx].ssid) + "' (" + String(bestRssi) + " dBm)!");
+    beginWifiAttempt(bestCredIdx, hasBssid ? bssidCopy : NULL, bestCh, bestRssi, "ROAM");
+    consecutivePollFails = 0;
+    return true;
+  }
+  return false;
+}
+
+void connectWiFi() {
+  WiFi.mode(WIFI_STA);
+  WiFi.setTxPower(WIFI_POWER_17dBm); // Slightly lower RF peak reduces Wi-Fi chip heat
+  WiFi.setSleep(false);             // Full RF until initial clock + TLS complete, then modem-sleep
+  WiFi.setAutoReconnect(true);
+  wifiStarted = true;
+  lastWifiRetryMs = millis();
+  lastWifiScanAtMs = millis();
+
+  Serial.println("Scanning configured school Wi-Fi networks for strongest signal...");
+  int found = WiFi.scanNetworks(false, false, false, 180);
+  if (found > 0 && applyBestFromWifiScanResults(found, true)) {
+    return;
+  }
+  if (found >= 0) WiFi.scanDelete();
+
+  // Fallback for hidden SSIDs or scan miss
+  for (int step = 0; step < WIFI_NETWORK_COUNT; step++) {
+    int idx = (fallbackWifiCursor + step) % WIFI_NETWORK_COUNT;
+    if (isConfiguredWifiEntry(idx)) {
+      fallbackWifiCursor = (idx + 1) % WIFI_NETWORK_COUNT;
+      beginWifiAttempt(idx, NULL, 0, -999, "FALLBACK");
+      return;
+    }
+  }
+  if (WIFI_NETWORK_COUNT > 0) {
+    beginWifiAttempt(0, NULL, 0, -999, "DEFAULT");
+  }
+}
+
+void maintainWiFi() {
+  unsigned long nowMs = millis();
+  if (WiFi.status() == WL_CONNECTED) {
+    wifiLinkUp = true;
+    if (activeWifiIdx >= 0 && activeWifiIdx < 8) {
+      wifiFailedUntilMs[activeWifiIdx] = 0;
+    }
+
+    // Complete pending async roam scan without blocking live polls
+    if (wifiAsyncScanRunning) {
+      int scanRes = WiFi.scanComplete();
+      if (scanRes >= 0) {
+        wifiAsyncScanRunning = false;
+        applyBestFromWifiScanResults(scanRes, false);
+      } else if (scanRes == WIFI_SCAN_FAILED) {
+        wifiAsyncScanRunning = false;
+        WiFi.scanDelete();
+      }
+      return;
+    }
+
+    // Auto-roam check: if connected Wi-Fi is weak (<= -76 dBm) or failing HTTP, scan silently for a stronger configured AP
+    int32_t curRssi = WiFi.RSSI();
+    bool signalWeak = (curRssi <= -76) || (consecutivePollFails >= 1);
+    if (signalWeak && !ringing && WIFI_NETWORK_COUNT > 1 &&
+        (lastWifiScanAtMs == 0 || nowMs - lastWifiScanAtMs >= 35000UL) &&
+        (lastWifiRoamAtMs == 0 || nowMs - lastWifiRoamAtMs >= 45000UL)) {
+      lastWifiScanAtMs = nowMs;
+      wifiAsyncScanRunning = true;
+      WiFi.scanNetworks(true, false, false, 150);
+    }
+    return;
+  }
+
+  wifiLinkUp = false;
+  wifiAsyncScanRunning = false;
+  if (!wifiStarted) { connectWiFi(); return; }
+
+  // If current AP attempt stalled > 8s, cool down that AP briefly and try strongest remaining Wi-Fi
+  wl_status_t st = WiFi.status();
+  bool authFailed = (st == WL_CONNECT_FAILED || st == WL_NO_SSID_AVAIL);
+  bool timedOut = (wifiAttemptStartedMs > 0 && (nowMs - wifiAttemptStartedMs >= 8000UL));
+  if (authFailed || timedOut || (nowMs - lastWifiRetryMs >= 10000UL)) {
+    lastWifiRetryMs = nowMs;
+    if ((authFailed || timedOut) && activeWifiIdx >= 0 && activeWifiIdx < 8) {
+      wifiFailedUntilMs[activeWifiIdx] = nowMs + 35000UL;
+    }
+    lastWifiScanAtMs = nowMs;
+    int found = WiFi.scanNetworks(false, false, false, 160);
+    if (found > 0 && applyBestFromWifiScanResults(found, true)) {
+      return;
+    }
+    if (found >= 0) WiFi.scanDelete();
+
+    for (int step = 0; step < WIFI_NETWORK_COUNT; step++) {
+      int idx = (fallbackWifiCursor + step) % WIFI_NETWORK_COUNT;
+      if (isConfiguredWifiEntry(idx)) {
+        fallbackWifiCursor = (idx + 1) % WIFI_NETWORK_COUNT;
+        beginWifiAttempt(idx, NULL, 0, -999, "RECONNECT");
+        return;
+      }
+    }
+  }
+}
+
+// Core 0 ONLY (reuses dedicated deviceHttp keep-alive socket)
+void sendCommandAck(const String& cmdId) {
+  if (!wifiLinkUp || WiFi.status() != WL_CONNECTED || chipIdHex.length() < 4 || cmdId.length() == 0) return;
   String devUrl = String(RTDB_URL) + "/esp32Bridge/devices/" + chipIdHex + ".json";
-  ackCmdHttp.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
-  ackCmdHttp.setTimeout(HTTP_TIMEOUT_MS);
-  if (ackCmdHttp.begin(devUrl)) {
-    ackCmdHttp.addHeader("Content-Type", "application/json");
+  deviceHttp.setReuse(true);
+  deviceHttp.setConnectTimeout(SYNC_HTTP_TIMEOUT_MS);
+  deviceHttp.setTimeout(SYNC_HTTP_TIMEOUT_MS);
+  if (deviceHttp.begin(devUrl)) {
+    deviceHttp.addHeader("Content-Type", "application/json");
     String payload = "{\\"lastAckCommandId\\":\\"" + sanitizeJsonText(cmdId) + "\\","
                    + "\\"lastAckAtMs\\":{\\".sv\\":\\"timestamp\\"},"
                    + "\\"lastSeenMs\\":{\\".sv\\":\\"timestamp\\"}}";
-    int code = ackCmdHttp.PATCH(payload);
-    ackCmdHttp.end();
+    int code = deviceHttp.PATCH(payload);
+    if (code > 0) {
+      String resp = deviceHttp.getString();
+      syncClockFromRtdbServerTsJson(resp);
+    } else {
+      closeDeviceSocket();
+    }
     lastPresencePingMs = millis();
     Serial.println("[ACK] Command " + cmdId + " -> HTTP " + String(code));
+  } else {
+    closeDeviceSocket();
   }
 }
 
-// Fast 0.9s presence ping reusing pollHttp's open keep-alive TLS socket (~90ms, zero heap spike)
+// Core 0 ONLY (uses dedicated deviceHttp keep-alive socket -> ZERO collision with pollHttp!)
 void sendFastPresencePing() {
-  if (WiFi.status() != WL_CONNECTED || chipIdHex.length() < 4 || consecutivePollFails >= 1) return;
+  if (!wifiLinkUp || WiFi.status() != WL_CONNECTED || chipIdHex.length() < 4 || consecutivePollFails >= 1) return;
+  lockState();
+  bool manSnap = espManualMode;
+  bool lockSnap = KEYPAD_ENABLED && keypadLockEnabled && (keypadPinHash.length() == 64) && !keypadUnlocked;
+  bool secDirty = pendingSecurityReport;
+  bool hwModeDirty = pendingHwModeReport;
+  String hwModeActSnap = pendingHwModeActId;
+  pendingSecurityReport = false;
+  pendingHwModeReport = false;
+  unlockState();
+
   String devUrl = String(RTDB_URL) + "/esp32Bridge/devices/" + chipIdHex + ".json";
-  pollHttp.setReuse(true);
-  pollHttp.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
-  pollHttp.setTimeout(HTTP_TIMEOUT_MS);
-  if (pollHttp.begin(devUrl)) {
-    pollHttp.addHeader("Content-Type", "application/json");
-    int code = pollHttp.PATCH("{\\"lastSeenMs\\":{\\".sv\\":\\"timestamp\\"}}");
+  deviceHttp.setReuse(true);
+  deviceHttp.setConnectTimeout(POLL_HTTP_TIMEOUT_MS);
+  deviceHttp.setTimeout(POLL_HTTP_TIMEOUT_MS);
+  if (deviceHttp.begin(devUrl)) {
+    deviceHttp.addHeader("Content-Type", "application/json");
+    String payload = String("{\\"lastSeenMs\\":{\\".sv\\":\\"timestamp\\"}");
+    if (secDirty || hwModeDirty) {
+      payload += ",\\"hardwareManualMode\\":" + String(manSnap ? "true" : "false")
+               + ",\\"keypadLocked\\":" + String(lockSnap ? "true" : "false");
+    }
+    if (hwModeDirty && hwModeActSnap.length() > 0) {
+      payload += ",\\"hwModeActionId\\":\\"" + sanitizeJsonText(hwModeActSnap) + "\\""
+               + ",\\"hwModeChangedAtMs\\":{\\".sv\\":\\"timestamp\\"}";
+    }
+    payload += "}";
+    int code = deviceHttp.PATCH(payload);
     if (code > 0) {
-      pollHttp.getString();
+      String resp = deviceHttp.getString();
+      syncClockFromRtdbServerTsJson(resp);
     } else {
-      closePollSocket();
+      if (secDirty || hwModeDirty) {
+        lockState();
+        if (secDirty) pendingSecurityReport = true;
+        if (hwModeDirty) pendingHwModeReport = true;
+        unlockState();
+      }
+      closeDeviceSocket();
     }
   } else {
-    closePollSocket();
+    if (secDirty || hwModeDirty) {
+      lockState();
+      if (secDirty) pendingSecurityReport = true;
+      if (hwModeDirty) pendingHwModeReport = true;
+      unlockState();
+    }
+    closeDeviceSocket();
   }
 }
 
+// Core 0 ONLY
 void reportSyncedSchedulesToDashboard(int itemCount, const String& summaryText) {
-  if (WiFi.status() != WL_CONNECTED || chipIdHex.length() < 4) return;
-  closePollSocket();
-  HTTPClient ackHttp;
+  if (!wifiLinkUp || WiFi.status() != WL_CONNECTED || chipIdHex.length() < 4) return;
   String devUrl = String(RTDB_URL) + "/esp32Bridge/devices/" + chipIdHex + ".json";
-  ackHttp.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
-  ackHttp.setTimeout(HTTP_TIMEOUT_MS);
-  if (ackHttp.begin(devUrl)) {
-    ackHttp.addHeader("Content-Type", "application/json");
+  deviceHttp.setReuse(true);
+  deviceHttp.setConnectTimeout(SYNC_HTTP_TIMEOUT_MS);
+  deviceHttp.setTimeout(SYNC_HTTP_TIMEOUT_MS);
+  if (deviceHttp.begin(devUrl)) {
+    deviceHttp.addHeader("Content-Type", "application/json");
     String clk = getCurrentClockStamp();
     String payload = "{\\"syncedActivityCount\\":" + String(itemCount) + ","
                    + "\\"syncedActivitiesSummary\\":\\"" + sanitizeJsonText(summaryText) + "\\","
@@ -6224,192 +9288,368 @@ void reportSyncedSchedulesToDashboard(int itemCount, const String& summaryText) 
                    + (clk.length() > 0 ? "\\"espClockStamp\\":\\"" + clk + "\\"," : "")
                    + "\\"lastScheduleSyncMs\\":{\\".sv\\":\\"timestamp\\"},"
                    + "\\"lastSeenMs\\":{\\".sv\\":\\"timestamp\\"}}";
-    ackHttp.PATCH(payload);
-    ackHttp.end();
+    int code = deviceHttp.PATCH(payload);
+    if (code > 0) {
+      deviceHttp.getString();
+    } else {
+      closeDeviceSocket();
+    }
     lastPresencePingMs = millis();
+  } else {
+    closeDeviceSocket();
   }
 }
 
-// Checks dashboard Assign/Unassign/Pin changes & updates heartbeat every 45s
+// Core 0 ONLY
 void syncDeviceHeartbeat() {
-  if (WiFi.status() != WL_CONNECTED || consecutivePollFails >= 1) return;
-  closePollSocket();
+  if (!wifiLinkUp || WiFi.status() != WL_CONNECTED || consecutivePollFails >= 1) return;
 
-  HTTPClient hbHttp;
+  lockState();
+  int slotCntSnap = offlineSlotCount;
+  bool nvsSnap = nvsVerified;
+  int tzSnap = timezoneOffsetMin;
+  int pinSnap = activeRelayPin;
+  bool manSnap = espManualMode;
+  bool lockSnap = KEYPAD_ENABLED && keypadLockEnabled && (keypadPinHash.length() == 64) && !keypadUnlocked;
+  bool hwModeDirty = pendingHwModeReport;
+  String hwModeActSnap = pendingHwModeActId;
+  pendingSecurityReport = false;
+  pendingHwModeReport = false;
+  unlockState();
+
   String devUrl = String(RTDB_URL) + "/esp32Bridge/devices/" + chipIdHex + ".json";
-  hbHttp.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
-  hbHttp.setTimeout(HTTP_TIMEOUT_MS);
+  deviceHttp.setReuse(true);
+  deviceHttp.setConnectTimeout(SYNC_HTTP_TIMEOUT_MS);
+  deviceHttp.setTimeout(SYNC_HTTP_TIMEOUT_MS);
 
-  if (hbHttp.begin(devUrl)) {
-    int getCode = hbHttp.GET();
+  if (deviceHttp.begin(devUrl)) {
+    deviceHttp.addHeader("Content-Type", "application/json");
+    String reqKey = normalizeSchoolKey(String(SCHOOL_NAME));
+    String clk = getCurrentClockStamp();
+    String payload = "{\\"chipId\\":\\"" + chipIdHex + "\\","
+                   + "\\"requestedSchoolName\\":\\"" + String(SCHOOL_NAME) + "\\","
+                   + "\\"requestedSchoolKey\\":\\"" + reqKey + "\\","
+                   + "\\"relayPin\\":" + String(pinSnap) + ","
+                   + "\\"firmwareVersion\\":\\"" + String(FW_VERSION) + "\\","
+                   + "\\"nvsSaved\\":" + String(nvsSnap ? "true" : "false") + ","
+                   + "\\"hardwareManualMode\\":" + String(manSnap ? "true" : "false") + ","
+                   + "\\"keypadLocked\\":" + String(lockSnap ? "true" : "false") + ","
+                   + (hwModeDirty && hwModeActSnap.length() > 0
+                        ? "\\"hwModeActionId\\":\\"" + sanitizeJsonText(hwModeActSnap) + "\\",\\"hwModeChangedAtMs\\":{\\".sv\\":\\"timestamp\\"},"
+                        : "")
+                   + "\\"syncedActivityCount\\":" + String(slotCntSnap) + ","
+                   + "\\"espTimezoneOffsetMin\\":" + String(tzSnap) + ","
+                   + (clk.length() > 0 ? "\\"espClockStamp\\":\\"" + clk + "\\"," : "")
+                   + "\\"lastSeenMs\\":{\\".sv\\":\\"timestamp\\"}}";
+    int pCode = deviceHttp.PATCH(payload);
+    if (pCode > 0) {
+      String pResp = deviceHttp.getString();
+      syncClockFromRtdbServerTsJson(pResp);
+    } else {
+      if (hwModeDirty) {
+        lockState();
+        pendingHwModeReport = true;
+        unlockState();
+      }
+      closeDeviceSocket();
+    }
+    lastPresencePingMs = millis();
+  }
+
+  if (deviceHttp.begin(devUrl)) {
+    int getCode = deviceHttp.GET();
     if (getCode == HTTP_CODE_OK) {
-      String body = hbHttp.getString();
+      String body = deviceHttp.getString();
       if (body != "null") {
         DynamicJsonDocument doc(1024);
         if (!deserializeJson(doc, body)) {
           bool manualUnassigned = doc["manualUnassigned"] | false;
           String assignedKey    = doc["schoolKey"] | "";
           String assignedName   = doc["schoolName"] | "";
-          int serverPin         = doc["relayPin"] | activeRelayPin;
-          if (serverPin != activeRelayPin) updateRelayPin(serverPin);
 
+          bool nvsAssignDirty = false;
+          bool newAssignVal = true;
+          bool nvsKeyDirty = false;
+          String newKeyVal = "";
+
+          lockState();
           if (manualUnassigned) {
+            if (deviceAssigned) nvsAssignDirty = true;
             deviceAssigned = false;
-            activeSchoolKey = "";
-            stopBell();
+            newAssignVal = false;
+            if (activeSchoolKey.length() > 0) { activeSchoolKey = ""; nvsKeyDirty = true; newKeyVal = ""; }
+            pendingCloud.hasStop = true;
           } else if (doc.containsKey("assigned") && !(doc["assigned"] | false)) {
+            if (deviceAssigned) nvsAssignDirty = true;
             deviceAssigned = false;
-            activeSchoolKey = "";
-            stopBell();
+            newAssignVal = false;
+            if (activeSchoolKey.length() > 0) { activeSchoolKey = ""; nvsKeyDirty = true; newKeyVal = ""; }
+            pendingCloud.hasStop = true;
           } else if (assignedKey.length() >= 2) {
-            deviceAssigned = true;
+            if (!deviceAssigned) { deviceAssigned = true; nvsAssignDirty = true; newAssignVal = true; }
             if (assignedKey != activeSchoolKey) {
               activeSchoolKey = assignedKey;
-              lastPollMs = 0; // Immediately poll newly linked school feed
+              nvsKeyDirty = true;
+              newKeyVal = activeSchoolKey;
+              lastSyncedScheduleTs = 0.0;
+              pendingScheduleSync = true;
+              pendingLcdRefresh = true;
+              lastPollMs = 0;
             }
             if (assignedName.length() > 0 && assignedName != lastLinkedSchool) {
               lastLinkedSchool = assignedName;
               Serial.println("Linked exclusively to school: " + assignedName);
             }
           }
+          if (activeSchoolKey.length() < 2 && strlen(SCHOOL_NAME) > 0 && deviceAssigned) {
+            activeSchoolKey = normalizeSchoolKey(String(SCHOOL_NAME));
+            nvsKeyDirty = true;
+            newKeyVal = activeSchoolKey;
+          }
+          unlockState();
+
+          // NVS Flash writes OUTSIDE sysMutex
+          if (nvsAssignDirty) preferences.putBool("assigned", newAssignVal);
+          if (nvsKeyDirty) preferences.putString("schoolKey", newKeyVal);
         }
       }
+    } else {
+      closeDeviceSocket();
     }
-    hbHttp.end();
-  }
-
-  if (hbHttp.begin(devUrl)) {
-    hbHttp.addHeader("Content-Type", "application/json");
-    String reqKey = normalizeSchoolKey(String(SCHOOL_NAME));
-    String clk = getCurrentClockStamp();
-    String payload = "{\\"chipId\\":\\"" + chipIdHex + "\\","
-                   + "\\"requestedSchoolName\\":\\"" + String(SCHOOL_NAME) + "\\","
-                   + "\\"requestedSchoolKey\\":\\"" + reqKey + "\\","
-                   + "\\"relayPin\\":" + String(activeRelayPin) + ","
-                   + "\\"firmwareVersion\\":\\"" + String(FW_VERSION) + "\\","
-                   + "\\"nvsSaved\\":" + String(nvsVerified ? "true" : "false") + ","
-                   + "\\"syncedActivityCount\\":" + String(offlineSlotCount) + ","
-                   + "\\"espTimezoneOffsetMin\\":" + String(timezoneOffsetMin) + ","
-                   + (clk.length() > 0 ? "\\"espClockStamp\\":\\"" + clk + "\\"," : "")
-                   + "\\"lastSeenMs\\":{\\".sv\\":\\"timestamp\\"}}";
-    hbHttp.PATCH(payload);
-    hbHttp.end();
-  }
-
-  if (activeSchoolKey.length() < 2 && strlen(SCHOOL_NAME) > 0 && deviceAssigned) {
-    activeSchoolKey = normalizeSchoolKey(String(SCHOOL_NAME));
   }
 }
 
-void parseSchedulesIntoSlots(JsonArray items) {
+void normalizeHHMM(const char* src, char* dst, size_t dstLen) {
+  if (!src || strlen(src) == 0) {
+    dst[0] = '\\0';
+    return;
+  }
+  int hh = 0, mm = 0;
+  if (sscanf(src, "%d:%d", &hh, &mm) == 2 && hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+    snprintf(dst, dstLen, "%02d:%02d", hh, mm);
+  } else {
+    strlcpy(dst, src, dstLen);
+  }
+}
+
+void parseOneSlotIntoStaging(JsonObject item, OfflineBellSlot& s) {
   static const char* DAY_NAMES[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
-  offlineSlotCount = 0;
-  for (JsonObject item : items) {
-    if (offlineSlotCount >= MAX_OFFLINE_SLOTS) break;
-    OfflineBellSlot& s = offlineSlots[offlineSlotCount];
-    memset(&s, 0, sizeof(OfflineBellSlot));
-    strlcpy(s.id, item["id"] | "sched", sizeof(s.id));
-    strlcpy(s.title, item["title"] | "Activity", sizeof(s.title));
-    strlcpy(s.time, item["time"] | "", sizeof(s.time));
-    strlcpy(s.endTime, item["endTime"] | "", sizeof(s.endTime));
-    strlcpy(s.profile, item["profile"] | "Studying", sizeof(s.profile));
-    strlcpy(s.examDate, item["examDate"] | "", sizeof(s.examDate));
-    s.durationSec = (int32_t)(item["durationSec"] | DEFAULT_DURATION_SEC);
-    s.enabled     = (item["enabled"] | true) ? 1 : 0;
-    s.dayMask     = 0;
-    JsonArray days = item["days"].as<JsonArray>();
-    for (JsonVariant d : days) {
+  memset(&s, 0, sizeof(OfflineBellSlot));
+  strlcpy(s.id, item["id"] | "sched", sizeof(s.id));
+  strlcpy(s.title, item["title"] | "Activity", sizeof(s.title));
+  normalizeHHMM(item["time"] | "", s.time, sizeof(s.time));
+  normalizeHHMM(item["endTime"] | "", s.endTime, sizeof(s.endTime));
+  strlcpy(s.profile, item["profile"] | "Studying", sizeof(s.profile));
+  strlcpy(s.examDate, item["examDate"] | "", sizeof(s.examDate));
+  const char* examStartDate = item["examStartDate"] | "";
+  const char* examEndDate = item["examEndDate"] | "";
+  if (!examStartDate || strlen(examStartDate) == 0) examStartDate = item["examDate"] | "";
+  if (!examEndDate || strlen(examEndDate) == 0) examEndDate = item["examDate"] | "";
+  strlcpy(s.examStartDate, examStartDate, sizeof(s.examStartDate));
+  strlcpy(s.examEndDate, examEndDate, sizeof(s.examEndDate));
+  s.durationSec = (int32_t)(item["durationSec"] | DEFAULT_DURATION_SEC);
+  s.enabled     = (item["enabled"] | true) ? 1 : 0;
+  s.dayMask     = 0;
+  JsonVariant daysVar = item["days"];
+  if (daysVar.is<JsonArray>()) {
+    for (JsonVariant d : daysVar.as<JsonArray>()) {
       const char* dStr = d.as<const char*>();
       if (!dStr) continue;
       for (int i = 0; i < 7; i++) {
-        if (strcmp(dStr, DAY_NAMES[i]) == 0) {
+        if (strncasecmp(dStr, DAY_NAMES[i], 3) == 0) {
           s.dayMask |= (1 << i);
           break;
         }
       }
     }
-    offlineSlotCount++;
-  }
-}
-
-// Downloads & saves full school timetable directly to verified ESP32 Flash NVS/EEPROM
-void syncOfflineScheduleCache() {
-  if (WiFi.status() != WL_CONNECTED || !deviceAssigned || activeSchoolKey.length() < 2) return;
-  closePollSocket();
-
-  HTTPClient schedHttp;
-  String schedUrl = String(RTDB_URL) + "/esp32Bridge/schools/" + activeSchoolKey + "/schedules.json";
-  schedHttp.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
-  schedHttp.setTimeout(HTTP_TIMEOUT_MS);
-
-  if (schedHttp.begin(schedUrl)) {
-    int code = schedHttp.GET();
-    if (code == HTTP_CODE_OK) {
-      String body = schedHttp.getString();
-      if (body != "null" && body.length() > 10) {
-        DynamicJsonDocument schedDoc(16384);
-        if (!deserializeJson(schedDoc, body) && (schedDoc.containsKey("schedules") || schedDoc.containsKey("updatedAtMs"))) {
-          bool autoEn   = schedDoc["autoRingEnabled"] | offlineAutoRing;
-          int tzMin     = schedDoc["timezoneOffsetMinutes"] | timezoneOffsetMin;
-          String prof   = schedDoc["activeProfile"] | cachedActiveProfile;
-          double updTs  = schedDoc["updatedAtMs"] | 0.0;
-          JsonArray items = schedDoc["schedules"].as<JsonArray>();
-          int itemCount = items.isNull() ? 0 : (int)items.size();
-
-          if (autoEn != offlineAutoRing) {
-            offlineAutoRing = autoEn;
-            preferences.putBool("autoRing", offlineAutoRing);
-          }
-          if (prof != cachedActiveProfile) {
-            cachedActiveProfile = prof;
-            preferences.putString("activeProf", cachedActiveProfile);
-          }
-          if (tzMin != timezoneOffsetMin) {
-            timezoneOffsetMin = tzMin;
-            preferences.putInt("tzOffset", timezoneOffsetMin);
-            syncNtpClock(true);
-          }
-
-          bool tsChanged = (updTs > 0.0 && updTs != lastSyncedScheduleTs) || !nvsVerified;
-          if (tsChanged || itemCount != offlineSlotCount) {
-            if (!items.isNull()) {
-              parseSchedulesIntoSlots(items);
-            } else {
-              offlineSlotCount = 0;
-            }
-            bool savedOk = saveOfflineSlotsToNvs();
-            if (updTs > 0.0) {
-              lastSyncedScheduleTs = updTs;
-              preferences.putDouble("schedTs", updTs);
-            }
-            Serial.println("Schedule saved (" + String(offlineSlotCount) + " activities, EEPROM NVS=" + String(savedOk ? "VERIFIED" : "FAIL") + ").");
-            printOfflineSlots();
-          }
-
-          if (tsChanged || lastSyncedScheduleTs == 0.0) {
-            String summary = buildSyncedSummaryFromSlots();
-            reportSyncedSchedulesToDashboard(offlineSlotCount, summary);
-          }
-          pendingScheduleSync = false;
+  } else if (daysVar.is<JsonObject>()) {
+    for (JsonPair kv : daysVar.as<JsonObject>()) {
+      const char* dStr = kv.value().as<const char*>();
+      if (!dStr) continue;
+      for (int i = 0; i < 7; i++) {
+        if (strncasecmp(dStr, DAY_NAMES[i], 3) == 0) {
+          s.dayMask |= (1 << i);
+          break;
         }
       }
     }
-    schedHttp.end();
   }
 }
 
-void pollSchoolBell() {
-  if (!deviceAssigned || activeSchoolKey.length() < 2) {
-    stopBell();
-    return;
+// Core 0 ONLY: parses JSON Array OR Object into caller-supplied staging buffer WITHOUT holding sysMutex
+int parseSchedulesVariantIntoStaging(JsonVariant schedVar, OfflineBellSlot* dstSlots) {
+  int count = 0;
+  if (schedVar.is<JsonArray>()) {
+    for (JsonObject item : schedVar.as<JsonArray>()) {
+      if (count >= MAX_OFFLINE_SLOTS) break;
+      if (item.isNull()) continue;
+      parseOneSlotIntoStaging(item, dstSlots[count]);
+      count++;
+    }
+  } else if (schedVar.is<JsonObject>()) {
+    for (JsonPair kv : schedVar.as<JsonObject>()) {
+      if (count >= MAX_OFFLINE_SLOTS) break;
+      JsonObject item = kv.value().as<JsonObject>();
+      if (item.isNull()) continue;
+      parseOneSlotIntoStaging(item, dstSlots[count]);
+      count++;
+    }
   }
-  if (WiFi.status() != WL_CONNECTED) {
-    return;
+  return count;
+}
+
+// Core 0 ONLY
+void syncOfflineScheduleCache() {
+  lockState();
+  bool okToRun = wifiLinkUp && (WiFi.status() == WL_CONNECTED) && deviceAssigned && (activeSchoolKey.length() >= 2);
+  String schoolKeySnap = activeSchoolKey;
+  unlockState();
+  if (!okToRun) return;
+
+  // Free secondary socket only if contiguous heap is tight; keep warm pollHttp TLS connection to RTDB_URL!
+  if (ESP.getMaxAllocHeap() < 48000) {
+    closeDeviceSocket();
   }
 
-  String url = String(RTDB_URL) + "/esp32Bridge/schools/" + activeSchoolKey + "/live.json";
+  String schedUrl = String(RTDB_URL) + "/esp32Bridge/schools/" + schoolKeySnap + "/schedules.json";
+  WiFi.setSleep(false); // Full RF speed while downloading full timetable JSON
+  pollHttp.setReuse(true);
+  pollHttp.setConnectTimeout(SYNC_HTTP_TIMEOUT_MS);
+  pollHttp.setTimeout(SYNC_HTTP_TIMEOUT_MS);
+
+  if (pollHttp.begin(schedUrl)) {
+    const char* hdrKeys[] = {"Date"};
+    pollHttp.collectHeaders(hdrKeys, 1);
+    int code = pollHttp.GET();
+    WiFi.setSleep(true);
+    if (code == HTTP_CODE_OK) {
+      lastSuccessfulPollMs = millis();
+      consecutivePollFails = 0;
+      syncClockFromHttpDate(pollHttp.header("Date"));
+      String body = pollHttp.getString();
+
+      if (body != "null" && body.length() > 10) {
+        size_t docCap = (body.length() * 4U) + 2048U;
+        if (docCap < 12288U) docCap = 12288U;
+        if (docCap > 36864U) docCap = 36864U;
+        uint32_t maxBlk = ESP.getMaxAllocHeap();
+        if (docCap + 4096U > maxBlk && maxBlk > 12288U) {
+          docCap = maxBlk - 4096U;
+        }
+        DynamicJsonDocument schedDoc(docCap);
+        DeserializationError err = deserializeJson(schedDoc, body);
+        if (err) {
+          Serial.println("[SCHED SYNC] JSON parse error: " + String(err.c_str()) + " (len=" + String(body.length()) + ", cap=" + String(docCap) + ", maxBlk=" + String(ESP.getMaxAllocHeap()) + ")");
+          return;
+        }
+        if (schedDoc.containsKey("schedules") || schedDoc.containsKey("updatedAtMs")) {
+          bool autoEn   = schedDoc["autoRingEnabled"] | offlineAutoRing;
+          bool svcSch   = (schedDoc.containsKey("serviceLocked") && schedDoc["serviceLocked"].as<bool>());
+          int tzMin     = schedDoc["timezoneOffsetMinutes"] | timezoneOffsetMin;
+          String prof   = schedDoc["activeProfile"] | cachedActiveProfile;
+          double updTs  = schedDoc["updatedAtMs"] | 0.0;
+          int stagingCnt = parseSchedulesVariantIntoStaging(schedDoc["schedules"], stagingSlots);
+
+          bool saveAutoDirty = false;
+          bool saveSvcSchDirty = false;
+          bool saveProfDirty = false;
+          bool tzChanged = false;
+          bool tsChanged = false;
+          bool shouldSwap = false;
+          bool shouldReport = false;
+          int syncedCnt = 0;
+
+          // Ultra-brief RAM swap under sysMutex (<50us, ZERO NVS inside lock!)
+          // Only lock from schedules.json (never unlock from cached schedules snapshot; live.json is authoritative)
+          lockState();
+          if (svcSch && !serviceLocked) {
+            serviceLocked = true;
+            saveSvcSchDirty = true;
+            pendingLcdRefresh = true;
+            pendingCloud.hasStart = false;
+            pendingCloud.hasStop = true;
+            keypadUnlocked = false;
+            keypadBuffer = "";
+          }
+          if (autoEn != offlineAutoRing) { offlineAutoRing = autoEn; saveAutoDirty = true; }
+          if (prof != cachedActiveProfile) { cachedActiveProfile = prof; saveProfDirty = true; }
+          if (tzMin != timezoneOffsetMin) { timezoneOffsetMin = tzMin; tzChanged = true; pendingLcdRefresh = true; }
+
+          tsChanged = (updTs > 0.0 && updTs != lastSyncedScheduleTs) || !nvsVerified;
+          bool contentChanged = (stagingCnt != offlineSlotCount) ||
+            (stagingCnt > 0 && memcmp(offlineSlots, stagingSlots, (size_t)stagingCnt * sizeof(OfflineBellSlot)) != 0);
+          shouldReport = tsChanged || contentChanged || (lastSyncedScheduleTs == 0.0);
+          shouldSwap = tsChanged || contentChanged;
+          if (shouldSwap) {
+            if (stagingCnt > 0) {
+              memcpy(offlineSlots, stagingSlots, (size_t)stagingCnt * sizeof(OfflineBellSlot));
+            }
+            offlineSlotCount = stagingCnt;
+            if (updTs > 0.0) lastSyncedScheduleTs = updTs;
+            if (selectedSlotIdx >= offlineSlotCount) selectedSlotIdx = 0;
+            pendingLcdRefresh = true;
+          }
+          syncedCnt = offlineSlotCount;
+          pendingScheduleSync = false;
+          unlockState();
+
+          // NVS Flash writes completely OUTSIDE sysMutex so Core 1 never stalls
+          if (saveSvcSchDirty) preferences.putBool("svcLocked", svcSch);
+          if (saveAutoDirty) preferences.putBool("autoRing", autoEn);
+          if (saveProfDirty) preferences.putString("activeProf", prof);
+          if (tzChanged) {
+            applyTimezoneEnv();
+            preferences.putInt("tzOffset", tzMin);
+            syncNtpClock(true);
+          }
+          bool savedOk = nvsVerified;
+          if (shouldSwap) {
+            savedOk = saveOfflineSlotsToNvsCore0(stagingSlots, stagingCnt);
+            lockState();
+            nvsVerified = savedOk;
+            unlockState();
+            if (updTs > 0.0) preferences.putDouble("schedTs", updTs);
+            Serial.println("Schedule saved (" + String(syncedCnt) + " activities, EEPROM NVS=" + String(savedOk ? "VERIFIED" : "FAIL") + ").");
+            printOfflineSlots();
+          }
+          if (shouldReport) {
+            int cntOut = 0;
+            String summary = buildSyncedSummarySnapshot(&cntOut);
+            reportSyncedSchedulesToDashboard(cntOut, summary);
+          }
+        }
+      }
+    } else {
+      Serial.println("[SCHED SYNC] HTTP failed Code=" + String(code) + " | Heap=" + String(ESP.getFreeHeap()) + " MaxBlk=" + String(ESP.getMaxAllocHeap()));
+      closePollSocket();
+    }
+  } else {
+    WiFi.setSleep(true);
+    Serial.println("[SCHED SYNC] pollHttp.begin() failed | Heap=" + String(ESP.getFreeHeap()) + " MaxBlk=" + String(ESP.getMaxAllocHeap()));
+    closePollSocket();
+  }
+}
+
+// Core 0 ONLY
+void pollSchoolBell() {
+  lockState();
+  bool assignedSnap = deviceAssigned;
+  String schoolKeySnap = activeSchoolKey;
+  String lastCmdSnap = lastCommandId;
+  String lastKpActSnap = lastKeypadActionId;
+  bool manualSnap = espManualMode;
+  unlockState();
+
+  if (!assignedSnap || schoolKeySnap.length() < 2) {
+    lockState();
+    pendingCloud.hasStop = true;
+    unlockState();
+    return;
+  }
+  if (!wifiLinkUp || WiFi.status() != WL_CONNECTED) return;
+
+  String url = String(RTDB_URL) + "/esp32Bridge/schools/" + schoolKeySnap + "/live.json";
   unsigned long nowPollMs = millis();
-  // Proactively recycle HTTPS keep-alive every 45s BEFORE router NAT or Firebase closes the idle socket
   if (lastPollUrl != url || (lastTlsRefreshMs > 0 && nowPollMs - lastTlsRefreshMs >= TLS_REFRESH_INTERVAL_MS)) {
     pollHttp.end();
     lastPollUrl = url;
@@ -6417,24 +9657,27 @@ void pollSchoolBell() {
   }
   if (lastTlsRefreshMs == 0) lastTlsRefreshMs = nowPollMs;
   pollHttp.setReuse(true);
-  pollHttp.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
-  pollHttp.setTimeout(HTTP_TIMEOUT_MS);
+  pollHttp.setConnectTimeout(POLL_HTTP_TIMEOUT_MS);
+  pollHttp.setTimeout(POLL_HTTP_TIMEOUT_MS);
 
   if (!pollHttp.begin(url)) {
     consecutivePollFails++;
     pollHttp.end();
     return;
   }
+  const char* hdrKeys[] = {"Date"};
+  pollHttp.collectHeaders(hdrKeys, 1);
   int httpCode = pollHttp.GET();
 
   if (httpCode == HTTP_CODE_OK) {
     lastSuccessfulPollMs = millis();
     consecutivePollFails = 0;
+    syncClockFromHttpDate(pollHttp.header("Date"));
 
     String response = pollHttp.getString();
     if (response == "null") return;
 
-    DynamicJsonDocument doc(3072);
+    DynamicJsonDocument doc(4096);
     DeserializationError jsonErr = deserializeJson(doc, response);
     if (jsonErr) {
       Serial.println("Live JSON parse error: " + String(jsonErr.c_str()));
@@ -6442,54 +9685,226 @@ void pollSchoolBell() {
     }
 
     bool enabled        = doc["enabled"] | true;
-    bool autoEn         = doc["autoRingEnabled"] | offlineAutoRing;
+    lockState();
+    bool prevSvcLocked  = serviceLocked;
+    unlockState();
+    bool svcLockedIn    = prevSvcLocked;
+    if (doc.containsKey("serviceLocked") && !doc["serviceLocked"].isNull()) {
+      svcLockedIn = doc["serviceLocked"].as<bool>();
+    }
+    JsonObject preCmd   = doc["command"];
+    String preCmdTitle  = preCmd["title"] | "";
+    if (!enabled && preCmdTitle == "SYSTEM LOCKED") {
+      svcLockedIn = true;
+    }
+    bool hasAutoKey     = doc.containsKey("autoRingEnabled") && !doc["autoRingEnabled"].isNull();
+    bool autoEn         = hasAutoKey ? doc["autoRingEnabled"].as<bool>() : offlineAutoRing;
+    String modeActId    = doc["modeActionId"] | "";
     int tzMin           = doc["timezoneOffsetMinutes"] | timezoneOffsetMin;
     String prof         = doc["activeProfile"] | cachedActiveProfile;
     double schedTs      = doc["schedulesUpdatedAtMs"] | 0.0;
     String linkedSchool = doc["schoolName"] | "";
-    int serverPin       = doc["relayPin"] | activeRelayPin;
+    String liveTitle    = doc["currentActivityTitle"] | "";
+    String liveStart    = doc["currentActivityTime"] | "";
+    String liveEnd      = doc["currentActivityEndTime"] | "";
+    String liveNxtTitle = doc["nextActivityTitle"] | "";
+    String liveNxtTime  = doc["nextActivityTime"] | "";
+    String liveNxtDate  = doc["nextActivityDate"] | "";
+    bool kpHasFlag      = doc.containsKey("keypadLockEnabled");
+    bool kpEnIn         = doc["keypadLockEnabled"] | keypadLockEnabled;
+    bool kpHasHash      = doc.containsKey("keypadPinHash");
+    String kpHashIn     = doc["keypadPinHash"] | keypadPinHash;
+    kpHashIn.toLowerCase();
+    int kpAutoIn        = doc["keypadAutoLockSec"] | keypadAutoLockSec;
+    if (kpAutoIn < 15) kpAutoIn = 15;
+    if (kpAutoIn > 600) kpAutoIn = 600;
+    String kpActId      = doc["keypadActionId"] | "";
+    String kpActType    = doc["keypadAction"] | "";
+    double kpActMs      = doc["keypadActionAtMs"] | 0.0;
+    bool saveSvcDirty   = false;
+    bool saveEnDirty    = false;
+    bool saveAutoDirty  = false;
+    bool saveProfDirty  = false;
+    bool tzChanged      = false;
+    bool saveKpEnDirty  = false;
+    bool saveKpHashDirty = false;
+    bool saveKpSecDirty = false;
+    bool saveKpActDirty = false;
+    bool saveWebModeDirty = false;
+    String saveWebModeVal = "";
+    bool webModeDidChange = false;
+    bool webModeForceMan  = false;
 
-    if (enabled != relayGlobalEnabled) {
-      relayGlobalEnabled = enabled;
-      preferences.putBool("relayEn", relayGlobalEnabled);
+    lockState();
+    if (svcLockedIn != serviceLocked) {
+      serviceLocked = svcLockedIn;
+      saveSvcDirty = true;
+      pendingLcdRefresh = true;
+      if (serviceLocked) {
+        pendingCloud.hasStart = false;
+        pendingCloud.hasStop = true;
+        keypadBuffer = "";
+        keypadUnlocked = false;
+      }
     }
-    if (autoEn != offlineAutoRing) {
-      offlineAutoRing = autoEn;
-      preferences.putBool("autoRing", offlineAutoRing);
+    if (enabled != relayGlobalEnabled) { relayGlobalEnabled = enabled; saveEnDirty = true; }
+    if (autoEn != offlineAutoRing) { offlineAutoRing = autoEn; saveAutoDirty = true; }
+    String lastWebSnap = lastWebModeActionId;
+    bool hasPendingHwMode = pendingHwModeReport;
+    if (modeActId.startsWith("web-mode-") && modeActId != lastWebSnap) {
+      lastWebModeActionId = modeActId;
+      saveWebModeDirty = true;
+      saveWebModeVal = modeActId;
+      bool targetMan = !autoEn;
+      if (targetMan != espManualMode) {
+        espManualMode = targetMan;
+        manualSnap = targetMan;
+        pendingSaveManMode = true;
+        pendingSecurityReport = true;
+        pendingHwModeReport = false;
+        pendingCloud.hasStart = false;
+        pendingCloud.hasStop = true;
+        pendingLcdRefresh = true;
+        pendingWebModeNotice = targetMan ? 1 : 2;
+        webModeForceMan = targetMan;
+        webModeDidChange = true;
+      }
+    } else if (modeActId.length() == 0 && lastWebSnap.length() == 0 && hasAutoKey && !hasPendingHwMode) {
+      bool targetMan = !autoEn;
+      if (targetMan != espManualMode) {
+        espManualMode = targetMan;
+        manualSnap = targetMan;
+        pendingSaveManMode = true;
+        pendingSecurityReport = true;
+        pendingLcdRefresh = true;
+        webModeForceMan = targetMan;
+        webModeDidChange = true;
+      }
     }
     if (prof != cachedActiveProfile) {
       cachedActiveProfile = prof;
-      preferences.putString("activeProf", cachedActiveProfile);
+      saveProfDirty = true;
+      pendingLcdRefresh = true;
+    }
+    if (kpHasFlag && kpEnIn != keypadLockEnabled) {
+      keypadLockEnabled = kpEnIn;
+      saveKpEnDirty = true;
+      if (kpEnIn) keypadUnlocked = false;
+      pendingSecurityReport = true;
+    }
+    if (kpHasHash && kpHashIn != keypadPinHash && (kpHashIn.length() == 64 || kpHashIn.length() == 0)) {
+      keypadPinHash = kpHashIn;
+      saveKpHashDirty = true;
+      keypadUnlocked = false;
+      keypadBuffer = "";
+      pendingSecurityReport = true;
+    }
+    if (kpAutoIn != keypadAutoLockSec) {
+      keypadAutoLockSec = kpAutoIn;
+      saveKpSecDirty = true;
+    }
+    if (kpActId.length() > 0 && kpActId != lastKpActSnap) {
+      lastKeypadActionId = kpActId;
+      saveKpActDirty = true;
+      if (kpActType == "unlock" && !serviceLocked) {
+        time_t nowEp = time(nullptr);
+        bool expiredAct = (nowEp >= 1700000000L && kpActMs > 1700000000000.0 && (((double)nowEp * 1000.0) - kpActMs) > 60000.0);
+        if (!expiredAct) {
+          keypadUnlocked = true;
+          keypadWrongAttempts = 0;
+          keypadLockoutUntilMs = 0;
+          keypadUnlockUntilMs = millis() + ((unsigned long)keypadAutoLockSec * 1000UL);
+          pendingSecurityReport = true;
+          pendingKeypadNotice = 1;
+        }
+      } else if (kpActType == "lock") {
+        keypadUnlocked = false;
+        keypadUnlockUntilMs = 0;
+        pendingSecurityReport = true;
+        pendingKeypadNotice = 2;
+      }
+    }
+    if (liveTitle != liveCurrentActTitle || liveStart != liveCurrentActStart || liveEnd != liveCurrentActEnd ||
+        liveNxtTitle != liveNextActTitle || liveNxtTime != liveNextActTime || liveNxtDate != liveNextActDate) {
+      liveCurrentActTitle = liveTitle;
+      liveCurrentActStart = liveStart;
+      liveCurrentActEnd   = liveEnd;
+      liveNextActTitle    = liveNxtTitle;
+      liveNextActTime     = liveNxtTime;
+      liveNextActDate     = liveNxtDate;
+      pendingLcdRefresh   = true;
     }
     if (tzMin != timezoneOffsetMin) {
       timezoneOffsetMin = tzMin;
-      preferences.putInt("tzOffset", timezoneOffsetMin);
-      syncNtpClock(true);
+      tzChanged = true;
+      pendingLcdRefresh = true;
     }
-    if (schedTs > 0.0 && schedTs != lastSyncedScheduleTs) {
+    if (!nvsVerified || (schedTs > 0.0 && schedTs != lastSyncedScheduleTs)) {
       pendingScheduleSync = true;
     }
-
-    if (!enabled) {
-      stopBell();
-      return;
+    if (serviceLocked || (!enabled && !espManualMode)) {
+      pendingCloud.hasStart = false;
+      pendingCloud.hasStop = true;
     }
     if (linkedSchool.length() > 0 && linkedSchool != lastLinkedSchool) {
       lastLinkedSchool = linkedSchool;
       Serial.println("Linked exclusively to school: " + linkedSchool);
     }
-    if (serverPin != activeRelayPin) updateRelayPin(serverPin);
+    unlockState();
+
+    // Flash NVS writes OUTSIDE sysMutex
+    if (saveSvcDirty) {
+      preferences.putBool("svcLocked", svcLockedIn);
+      Serial.println(svcLockedIn ? "[BILLING LOCK] SYSTEM LOCKED (OFF by BellCraft Admin)" : "[BILLING LOCK] SYSTEM UNLOCKED (ON by BellCraft Admin)");
+      if (hardwareTaskHandle != NULL) {
+        xTaskNotifyGive(hardwareTaskHandle);
+      }
+    }
+    if (saveEnDirty) preferences.putBool("relayEn", enabled);
+    if (saveAutoDirty) preferences.putBool("autoRing", autoEn);
+    if (saveWebModeDirty) preferences.putString("lastWebMode", saveWebModeVal);
+    if (webModeDidChange) {
+      Serial.println(webModeForceMan
+        ? "[WEB SYNC] Dashboard switched Hardware to MANUAL MODE."
+        : "[WEB SYNC] Dashboard switched Hardware to AUTOMATIC MODE.");
+      if (hardwareTaskHandle != NULL) {
+        xTaskNotifyGive(hardwareTaskHandle);
+      }
+    }
+    if (saveProfDirty) preferences.putString("activeProf", prof);
+    if (saveKpEnDirty) preferences.putBool("kpEn", kpEnIn);
+    if (saveKpHashDirty) {
+      preferences.putString("kpHash", kpHashIn);
+      Serial.println("[SECURITY] Keypad PIN hash updated & cached to NVS.");
+    }
+    if (saveKpSecDirty) preferences.putInt("kpLockSec", kpAutoIn);
+    if (saveKpActDirty) preferences.putString("lastKpAct", kpActId);
+    if (tzChanged) {
+      applyTimezoneEnv();
+      preferences.putInt("tzOffset", tzMin);
+      syncNtpClock(true);
+    }
+    if (svcLockedIn || !enabled) return;
 
     JsonObject cmd   = doc["command"];
     bool ringNow     = cmd["ringNow"] | false;
     String commandId = cmd["commandId"] | "";
     String trigType  = cmd["triggerType"] | "Automatic";
+    String cmdTitle  = cmd["title"] | "School Bell";
+    String cmdProf   = cmd["profile"] | "";
     int duration     = cmd["durationSec"] | DEFAULT_DURATION_SEC;
 
-    if (ringNow && commandId.length() > 0 && !isDuplicateCommand(commandId)) {
+    bool isManualOrTest = (trigType == "Manual" || trigType == "Test");
+    if (manualSnap && !isManualOrTest) {
+      if (ringNow && commandId.length() > 0 && commandId != lastCmdSnap) {
+        saveCommandId(commandId);
+        Serial.println("[MANUAL MODE] Blocked Auto command: " + commandId + " (" + cmdTitle + ")");
+      }
+      return;
+    }
+
+    if (ringNow && commandId.length() > 0 && commandId != lastCmdSnap) {
       time_t nowEpoch = time(nullptr);
-      bool isManualOrTest = (trigType == "Manual" || trigType == "Test");
-      // Manual & Test commands execute immediately even during early boot before NTP replies
       if (!isManualOrTest && nowEpoch < 1700000000L && millis() < 12000) {
         return;
       }
@@ -6509,21 +9924,46 @@ void pollSchoolBell() {
           return;
         }
       }
-      startBell(commandId, duration);
-      pendingAckCmdId = commandId;
+      bool singlePulse = cmd["singlePulse"] | false;
+      bool isExamBell = !singlePulse && (isExamProfileStr(cmdProf.c_str()) || (trigType == "Automatic" && isExamProfileStr(prof.c_str())));
       String curStamp = getCurrentClockStamp();
-      if (curStamp.length() >= 16) lastOnlineTriggerMinute = curStamp;
+      lockState();
+      if (!isManualOrTest && !singlePulse && curStamp.length() >= 16 &&
+          (curStamp == lastOnlineTriggerMinute || curStamp == lastOfflineMinuteKey)) {
+        unlockState();
+        saveCommandId(commandId);
+        Serial.println("[SINGLE-BELL] Ignored duplicate minute bell (" + curStamp + "): " + commandId);
+        return;
+      }
+      pendingCloud.hasStart       = true;
+      pendingCloud.hasStop        = false;
+      pendingCloud.isExam         = isExamBell;
+      pendingCloud.isManualOrTest = isManualOrTest;
+      pendingCloud.durationSec    = duration;
+      pendingCloud.commandId      = commandId;
+      pendingCloud.title          = cmdTitle;
+      pendingAckCmdId             = commandId;
+      if (!isManualOrTest && !singlePulse && curStamp.length() >= 16) lastOnlineTriggerMinute = curStamp;
+      unlockState();
+      if (hardwareTaskHandle != NULL) {
+        xTaskNotifyGive(hardwareTaskHandle);
+      }
     } else if (!ringNow && ringing && commandId.startsWith("stop-")) {
-      stopBell();
+      lockState();
+      pendingCloud.hasStop = true;
+      unlockState();
+      if (hardwareTaskHandle != NULL) {
+        xTaskNotifyGive(hardwareTaskHandle);
+      }
     }
   } else {
     consecutivePollFails++;
     closePollSocket();
-    if (consecutivePollFails == 1 || consecutivePollFails % 4 == 0) {
-      Serial.print("HTTP poll retry (Code ");
+    if (consecutivePollFails == 1 || consecutivePollFails == OFFLINE_FAIL_THRESHOLD) {
+      Serial.print("HTTP poll failed (Code ");
       Serial.print(httpCode);
       if (consecutivePollFails >= OFFLINE_FAIL_THRESHOLD) {
-        Serial.println(") - Autonomous EEPROM Failover armed");
+        Serial.println(") - Autonomous EEPROM Failover ARMED immediately!");
       } else {
         Serial.println(")");
       }
@@ -6531,47 +9971,135 @@ void pollSchoolBell() {
   }
 }
 
-// Pre-flight autonomous timetable engine: runs immediately offline AND backs up closed browsers online
+// Core 0 FreeRTOS Task — Network, Cloud Polling & ALL NVS Flash Storage (never stalls Core 1!)
+void networkSyncTask(void* pvParameters) {
+  (void)pvParameters;
+  for (;;) {
+    maintainWiFi();
+    unsigned long nowMs = millis();
+
+    // Flush deferred NVS flags from Core 1 asynchronously without locking Core 1
+    bool doSaveCmd = false;
+    String cmdSnap = "";
+    bool doSaveMan = false;
+    bool manSnap = false;
+    bool doSaveModeAct = false;
+    uint32_t seqSnap = 0;
+    lockState();
+    if (pendingSaveLastCmd) { pendingSaveLastCmd = false; doSaveCmd = true; cmdSnap = lastCommandId; }
+    if (pendingSaveManMode) { pendingSaveManMode = false; doSaveMan = true; manSnap = espManualMode; }
+    if (pendingSaveModeAct) { pendingSaveModeAct = false; doSaveModeAct = true; seqSnap = hwModeSeq; }
+    unlockState();
+    if (doSaveCmd) preferences.putString("lastCmd", cmdSnap);
+    if (doSaveMan) preferences.putBool("manMode", manSnap);
+    if (doSaveModeAct) preferences.putUInt("hwModeSeq", seqSnap);
+
+    if (wifiLinkUp && WiFi.status() == WL_CONNECTED) {
+      syncNtpClock(false);
+      unsigned long pollInterval = (consecutivePollFails >= OFFLINE_FAIL_THRESHOLD)
+        ? OFFLINE_POLL_RETRY_MS
+        : (consecutivePollFails > 0 ? FAST_RETRY_INTERVAL_MS : POLL_INTERVAL_MS);
+      bool ranHeavySyncThisPass = false;
+
+      if (!firstPollAttempted || (nowMs - lastPollMs >= pollInterval)) {
+        firstPollAttempted = true;
+        lastPollMs = nowMs;
+        pollSchoolBell();
+      }
+
+      lockState();
+      String ackId = pendingAckCmdId;
+      bool needSched = pendingScheduleSync;
+      double schedTsSnap = lastSyncedScheduleTs;
+      bool nvsSnap = nvsVerified;
+      unlockState();
+
+      if (ackId.length() > 0 && !ringing && consecutivePollFails == 0) {
+        lockState();
+        pendingAckCmdId = "";
+        unlockState();
+        sendCommandAck(ackId);
+        ranHeavySyncThisPass = true;
+      }
+      if (!ranHeavySyncThisPass && !ringing && consecutivePollFails == 0 && (lastHeartbeatMs == 0 || nowMs - lastHeartbeatMs >= HEARTBEAT_INTERVAL_MS)) {
+        lastHeartbeatMs = nowMs;
+        syncDeviceHeartbeat();
+        lastPresencePingMs = millis();
+        if (schedTsSnap == 0.0 || !nvsSnap) {
+          lockState();
+          pendingScheduleSync = true;
+          unlockState();
+        }
+        ranHeavySyncThisPass = true;
+      }
+      if (!ranHeavySyncThisPass && !ringing && needSched && consecutivePollFails == 0 && (lastSchedSyncTryMs == 0 || nowMs - lastSchedSyncTryMs >= 5000)) {
+        lastSchedSyncTryMs = nowMs;
+        syncOfflineScheduleCache();
+        lastPresencePingMs = millis();
+        ranHeavySyncThisPass = true;
+      }
+      if (!ranHeavySyncThisPass && consecutivePollFails == 0 && (pendingSecurityReport || pendingHwModeReport || (nowMs - lastPresencePingMs >= PRESENCE_PING_INTERVAL_MS))) {
+        lastPresencePingMs = nowMs;
+        sendFastPresencePing();
+      }
+    }
+
+    // Keep RTC RAM & NVS clock checkpoint updated while running
+    time_t curEp = time(nullptr);
+    if (curEp >= 1700000000L) {
+      if (nowMs - lastRtcRamSaveMs >= 1000) {
+        lastRtcRamSaveMs = nowMs;
+        rtcLastEpoch = curEp;
+        rtcClockMagic = 0xBC202601UL;
+      }
+      if (nowMs - lastNvsClockSaveMs >= NVS_CLOCK_SAVE_MS) {
+        saveNvsClockCheckpoint(curEp);
+      }
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(35)); // Let Core 0 sleep coolly between network cycles
+  }
+}
+
+// Core 1 ONLY — Autonomous EEPROM timetable engine (runs immediately when network/WiFi drops!)
 void checkOfflineSchedule() {
   unsigned long nowMs = millis();
-  if (nowMs - lastOfflineCheckMs < 400) return;
+  if (nowMs - lastOfflineCheckMs < 250) return;
   lastOfflineCheckMs = nowMs;
 
-  if (!deviceAssigned || activeSchoolKey.length() < 2) return;
-  if (!relayGlobalEnabled || !offlineAutoRing || offlineSlotCount == 0) return;
+  if (serviceLocked || espManualMode || !deviceAssigned || activeSchoolKey.length() < 2) return;
 
-  bool networkDown = (WiFi.status() != WL_CONNECTED)
-                  || (consecutivePollFails >= 1)
-                  || (lastSuccessfulPollMs == 0 && nowMs > 8000)
-                  || (lastSuccessfulPollMs > 0 && nowMs - lastSuccessfulPollMs > 5000);
+  bool networkDown = isNetworkOfflineNow();
+
+  // Offline EEPROM Failover: when Wi-Fi/internet is OFF, ALWAYS run EEPROM schedules (unless Button 1 Manual Mode is ON or Master Relay is OFF).
+  // When ONLINE, respect web autoRingEnabled so Web Manual mode isn't overridden by local backup.
+  if (!relayGlobalEnabled || (!networkDown && !offlineAutoRing)) {
+    if (networkDown && (!wasOfflineMode || nowMs - lastOfflineLogMs >= 15000)) {
+      wasOfflineMode = true;
+      lastOfflineLogMs = nowMs;
+      Serial.println("[OFFLINE] Skipped EEPROM auto-ring: masterRelayEnabled=0");
+    }
+    return;
+  }
 
   time_t nowEpoch = time(nullptr);
   if (nowEpoch < 1700000000L) {
     if (networkDown && (!wasOfflineMode || nowMs - lastOfflineLogMs >= 15000)) {
       wasOfflineMode = true;
       lastOfflineLogMs = nowMs;
-      Serial.println("[OFFLINE MODE] Waiting for first NTP clock sync (connect WiFi once while powered on).");
+      Serial.println("[OFFLINE MODE] No valid clock yet (connect WiFi once or attach DS3231 I2C RTC on 0x68).");
     }
     return;
   }
 
   struct tm t;
   localtime_r(&nowEpoch, &t);
-  struct tm previousDay = t;
-  previousDay.tm_mday -= 1;
-  previousDay.tm_hour = 12;
-  previousDay.tm_min = 0;
-  previousDay.tm_sec = 0;
-  time_t previousDayEpoch = mktime(&previousDay);
-  localtime_r(&previousDayEpoch, &previousDay);
 
   static const char* DAY_NAMES[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
   String todayDay = String(DAY_NAMES[t.tm_wday]);
 
   char dateBuf[11];
   snprintf(dateBuf, sizeof(dateBuf), "%04d-%02d-%02d", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
-  char previousDateBuf[11];
-  snprintf(previousDateBuf, sizeof(previousDateBuf), "%04d-%02d-%02d", previousDay.tm_year + 1900, previousDay.tm_mon + 1, previousDay.tm_mday);
 
   char hmBuf[6];
   snprintf(hmBuf, sizeof(hmBuf), "%02d:%02d", t.tm_hour, t.tm_min);
@@ -6583,130 +10111,235 @@ void checkOfflineSchedule() {
     if (!wasOfflineMode || nowMs - lastOfflineLogMs >= 15000) {
       wasOfflineMode = true;
       lastOfflineLogMs = nowMs;
-      Serial.println("[OFFLINE MODE] Armed | Clock: " + String(dateBuf) + " " + String(hmsBuf) + " (" + todayDay + ") | Profile: " + cachedActiveProfile + " | Slots: " + String(offlineSlotCount));
+      Serial.println("[OFFLINE EEPROM] Armed | Clock: " + String(dateBuf) + " " + String(hmsBuf) + " (" + todayDay + ") | Profile: " + cachedActiveProfile + " | Slots: " + String(offlineSlotCount));
     }
   } else {
     wasOfflineMode = false;
   }
 
-  // Only fire within the active minute window (0..45s); if online, give dashboard 0..5s priority first
-  if (t.tm_sec > 45) return;
-  if (!networkDown && t.tm_sec < 6) return;
-
   String curStamp = String(dateBuf) + " " + String(hmBuf);
-  if (curStamp == lastOnlineTriggerMinute) return; // Already fired via cloud command this minute
+  lockState();
+  String onlineMinSnap  = lastOnlineTriggerMinute;
+  String offlineMinSnap = lastOfflineMinuteKey;
+  String lastCmdSnap    = lastCommandId;
+  String activeProfile  = cachedActiveProfile.length() > 0 ? cachedActiveProfile : String("Studying");
+  int slotCnt = offlineSlotCount;
+  unlockState();
 
+  if (slotCnt == 0) return;
+
+  bool activeIsExam = isExamProfileStr(activeProfile.c_str());
+
+  String matchedCmd = "";
+  String matchedTitle = "";
+  int matchedDur = DEFAULT_DURATION_SEC;
+  bool matchedExam = false;
+  int matchedPriority = 0; // 3 = start, 2 = end, 1 = exact 1/2 total exam time
+  String matchedTrigKey = "";
+  bool matchedIsHalf = false;
+
+  lockState();
   for (int i = 0; i < offlineSlotCount; i++) {
     const OfflineBellSlot& s = offlineSlots[i];
     if (!s.enabled) continue;
+    bool slotIsExam = isExamProfileStr(s.profile);
+    if (slotIsExam != activeIsExam) continue;
 
-    // Day selections represent the start date; overnight end bells use the previous start date.
-    bool overnight = strlen(s.endTime) == 5 && strcmp(s.endTime, s.time) < 0;
-    bool startDayMatches = false;
-    bool endDayMatches = false;
-    if (strlen(s.examDate) > 0) {
-      startDayMatches = (strcmp(s.examDate, dateBuf) == 0);
-      endDayMatches = (strcmp(s.examDate, overnight ? previousDateBuf : dateBuf) == 0);
+    time_t examStartAt = 0;
+    time_t examEndAt = 0;
+    bool dayMatches = false;
+    if (slotIsExam) {
+      examStartAt = scheduleDateTimeEpoch(
+        strlen(s.examStartDate) == 10 ? s.examStartDate : s.examDate, s.time);
+      examEndAt = scheduleDateTimeEpoch(
+        strlen(s.examEndDate) == 10 ? s.examEndDate : s.examDate,
+        strlen(s.endTime) == 5 ? s.endTime : s.time);
+      dayMatches = examStartAt > 0 && examEndAt > examStartAt &&
+        nowEpoch >= examStartAt && nowEpoch <= examEndAt + 15;
     } else {
-      startDayMatches = ((s.dayMask & (1 << t.tm_wday)) != 0);
-      endDayMatches = ((s.dayMask & (1 << (overnight ? previousDay.tm_wday : t.tm_wday))) != 0);
+      dayMatches = (s.dayMask & (1 << t.tm_wday)) != 0;
     }
+    if (!dayMatches) continue;
 
     const char* triggerKind = "";
-    if (startDayMatches && strcmp(s.time, hmBuf) == 0) {
-      triggerKind = "start";
-    } else if (endDayMatches && strlen(s.endTime) == 5 && strcmp(s.endTime, s.time) != 0 && strcmp(s.endTime, hmBuf) == 0) {
-      triggerKind = "end";
-    }
+    int candPriority = 0;
+    bool candExam = false;
+    int candDur = (int)s.durationSec;
+    String candTitle = String(s.title);
+    String candTrigKey = "";
+    bool candIsHalf = false;
 
-    if (triggerKind[0] != '\\0') {
-      String trigKey = String(dateBuf) + "-" + String(hmBuf) + "-" + String(s.id) + "-" + String(triggerKind);
-      if (trigKey != lastOfflineTriggerKey) {
-        lastOfflineTriggerKey = trigKey;
-        String offCmd = String(networkDown ? "offline-" : "auto-esp-") + trigKey;
-        Serial.println(String(networkDown ? "[OFFLINE EEPROM] " : "[AUTONOMOUS] ") + "Verified bell trigger -> " + String(s.title) + " at " + String(hmBuf) + " (" + String(triggerKind) + ")");
-        startBell(offCmd, (int)s.durationSec);
-        break;
+    // Single bell per minute: never trigger both End of activity 1 and Start of activity 2 at the same HH:MM!
+    bool minuteFree = (curStamp != offlineMinSnap) && (curStamp != onlineMinSnap);
+    bool allowStartEnd = minuteFree && (networkDown || t.tm_sec >= 6);
+
+    bool examStartDue = slotIsExam && examStartAt > 0 &&
+      nowEpoch >= examStartAt && nowEpoch <= examStartAt + 15;
+    bool examEndDue = slotIsExam && examEndAt > 0 &&
+      nowEpoch >= examEndAt && nowEpoch <= examEndAt + 15;
+
+    if (allowStartEnd && slotIsExam && examStartDue) {
+      triggerKind = "start";
+      candPriority = 3;
+      candExam = true;
+      candTrigKey = String(s.id) + "-start-" + String((long)examStartAt);
+    } else if (allowStartEnd && slotIsExam && examEndDue) {
+      triggerKind = "end";
+      candPriority = 2;
+      candExam = true;
+      candTrigKey = String(s.id) + "-end-" + String((long)examEndAt);
+    } else if (allowStartEnd && !slotIsExam && strcmp(s.time, hmBuf) == 0) {
+      triggerKind = "start";
+      candPriority = 3; // Prefer starting activity title when end == next start (e.g. 12:30)
+      candTrigKey = String(dateBuf) + "-" + String(hmBuf) + "-min";
+    } else if (allowStartEnd && !slotIsExam && strlen(s.endTime) == 5 && strcmp(s.endTime, s.time) != 0 && strcmp(s.endTime, hmBuf) == 0) {
+      triggerKind = "end";
+      candPriority = 2;
+      candTrigKey = String(dateBuf) + "-" + String(hmBuf) + "-min";
+    } else if (slotIsExam && examStartAt > 0 && examEndAt > examStartAt) {
+      time_t halfwayAt = examStartAt + ((examEndAt - examStartAt) / 2);
+      bool webAlreadyHalf = lastCmdSnap.indexOf(String(s.id) + "-half") >= 0;
+      bool halfWindowOk = networkDown
+        ? (nowEpoch >= halfwayAt && nowEpoch <= halfwayAt + 15)
+        : (!webAlreadyHalf && nowEpoch >= halfwayAt + 6 && nowEpoch <= halfwayAt + 15);
+      if (halfWindowOk) {
+        long totalSec = (long)(examEndAt - examStartAt);
+        triggerKind = "half";
+        candPriority = 1;
+        candExam = false;
+        candDur = 1;
+        candTitle = String(s.title) + " (1/2)";
+        candTrigKey = String(s.id) + "-half-" + String((long)halfwayAt) + "-" + String(totalSec);
+        candIsHalf = true;
       }
     }
+
+    if (triggerKind[0] != '\\0' && candPriority > matchedPriority) {
+      bool alreadyRan = candIsHalf ? (candTrigKey == lastHalfTriggerKey) : (candTrigKey == lastOfflineTriggerKey);
+      if (!alreadyRan) {
+        matchedPriority = candPriority;
+        matchedTrigKey = candTrigKey;
+        matchedIsHalf = candIsHalf;
+        matchedCmd = String(networkDown ? "offline-" : "auto-esp-") + candTrigKey;
+        matchedExam = candExam;
+        matchedDur = candDur;
+        matchedTitle = candTitle;
+        if (candPriority == 3) break; // Found starting slot; scan still stops immediately without ringing again for End
+      }
+    }
+  }
+  if (matchedTrigKey.length() > 0) {
+    if (matchedIsHalf) {
+      lastHalfTriggerKey = matchedTrigKey;
+    } else {
+      lastOfflineTriggerKey = matchedTrigKey;
+      lastOfflineMinuteKey = curStamp;
+    }
+  }
+  unlockState();
+
+  if (matchedCmd.length() > 0) {
+    Serial.println(String(networkDown ? "[OFFLINE EEPROM] " : "[AUTONOMOUS] ") + "Verified bell trigger -> " + matchedTitle + " (" + String(matchedDur) + "s) at " + String(hmsBuf));
+    startBell(matchedCmd, matchedDur, matchedExam, matchedTitle);
+  }
+}
+
+// Core 1 FreeRTOS Task — Real-time Hardware, Interrupt Buttons, Relay, LEDs, LCD & Offline EEPROM
+void hardwareControlTask(void* pvParameters) {
+  (void)pvParameters;
+  for (;;) {
+    if (pendingRtcWrite) {
+      pendingRtcWrite = false;
+      writeTimeToExternalRtc(time(nullptr));
+    }
+    if (isrBtn1Touched || isrBtn2Touched || isrBtn3Touched) {
+      isrBtn1Touched = false;
+      isrBtn2Touched = false;
+      isrBtn3Touched = false;
+    }
+    checkHardwareButtons();
+    pollHardwareKeypad();
+    checkRingDuration();
+    applyPendingCloudCommands();
+    checkOfflineSchedule();
+    updateStatusLeds();
+    updateLcd(false);
+    // Sleep up to 12ms cleanly (saves power/heat) OR wake instantaneously in microseconds on GPIO button ISR!
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(12));
   }
 }
 
 void setup() {
+  setCpuFrequencyMhz(160); // 160MHz cuts ESP32 CPU heat/power ~35% while keeping TLS + RTOS blazing fast
   Serial.begin(115200);
   delay(200);
-  Serial.println("BellCraft Automatic School Bell - ESP32 Firmware V2.10 (0.9s Live Presence + Instant Command + Single-TLS)");
+  Serial.println("BellCraft Automatic School Bell - ESP32 Firmware V2.36 (2-Way Mode + Manual Ring + Lock)");
+  sysMutex = xSemaphoreCreateMutex();
+  initializeHardwareIndicators();
   initializeRelay();
-#if MANUAL_BTN_PIN >= 0
-  if (MANUAL_BTN_PIN != activeRelayPin) {
-    pinMode(MANUAL_BTN_PIN, INPUT_PULLUP);
-  }
-#endif
   chipIdHex = getEsp32ChipId();
   Serial.println("Detected ESP32 Chip ID: " + chipIdHex);
   Serial.println("Configured School: " + String(SCHOOL_NAME));
   activeSchoolKey = normalizeSchoolKey(String(SCHOOL_NAME));
+
   if (preferences.begin("bellcraft", false)) {
     lastCommandId        = preferences.getString("lastCmd", "");
+    lastKeypadActionId   = preferences.getString("lastKpAct", "");
+    lastWebModeActionId  = preferences.getString("lastWebMode", "");
+    hwModeSeq            = preferences.getUInt("hwModeSeq", 0);
     cachedActiveProfile  = preferences.getString("activeProf", "Studying");
     offlineAutoRing      = preferences.getBool("autoRing", true);
+    espManualMode        = preferences.getBool("manMode", false);
     relayGlobalEnabled   = preferences.getBool("relayEn", true);
+    serviceLocked        = preferences.getBool("svcLocked", false);
+    if (serviceLocked) {
+      setRelayHardware(false);
+      Serial.println("[BILLING LOCK] Booted in SYSTEM LOCKED state (OFF by BellCraft Admin).");
+    }
+    keypadLockEnabled    = preferences.getBool("kpEn", false);
+    keypadPinHash        = preferences.getString("kpHash", "");
+    keypadPinHash.toLowerCase();
+    keypadAutoLockSec    = preferences.getInt("kpLockSec", 45);
+    if (keypadAutoLockSec < 15 || keypadAutoLockSec > 600) keypadAutoLockSec = 45;
+    keypadUnlocked       = false; // Always boot locked when Keypad Lock is enabled
     timezoneOffsetMin    = preferences.getInt("tzOffset", timezoneOffsetMin);
     lastSyncedScheduleTs = preferences.getDouble("schedTs", 0.0);
+    String savedSchoolK  = preferences.getString("schoolKey", "");
+    if (activeSchoolKey.length() < 2 && savedSchoolK.length() >= 2) {
+      activeSchoolKey = savedSchoolK;
+      deviceAssigned = preferences.getBool("assigned", true);
+    } else if (activeSchoolKey.length() >= 2) {
+      preferences.putString("schoolKey", activeSchoolKey);
+      deviceAssigned = preferences.getBool("assigned", true);
+    }
     loadOfflineSlotsFromNvs();
+    restoreClockOfflineFallback();
     if (offlineSlotCount > 0) {
       Serial.println("Offline schedule loaded from Flash EEPROM/NVS (" + String(offlineSlotCount) + " slots, NVS=" + String(nvsVerified ? "VERIFIED" : "WARN") + ").");
       printOfflineSlots();
     }
+    if (keypadLockEnabled && keypadPinHash.length() == 64) {
+      Serial.println("[SECURITY] Hardware Keypad Lock ARMED (PIN hash cached in NVS).");
+    }
   }
+
+  WiFi.onEvent(onWiFiEvent);
+  updateLcd(true);
   connectWiFi();
+
+  // Pin Hardware Real-Time Task strictly to Core 1 (Priority 3) & Network/Storage Task strictly to Core 0 (Priority 1)
+  xTaskCreatePinnedToCore(hardwareControlTask, "hwCore1",  6144, NULL, 3, &hardwareTaskHandle, 1);
+  xTaskCreatePinnedToCore(networkSyncTask,     "netCore0", 12288, NULL, 1, &networkTaskHandle,  0);
+
+  // Hardware falling-edge interrupts wake Core 1 task in microseconds on button touch
+  attachInterrupt(digitalPinToInterrupt(BTN1_MANUAL_PIN), onBtn1FallISR, FALLING);
+  attachInterrupt(digitalPinToInterrupt(BTN2_UP_PIN),     onBtn2FallISR, FALLING);
+  attachInterrupt(digitalPinToInterrupt(BTN3_DOWN_PIN),   onBtn3FallISR, FALLING);
 }
 
 void loop() {
-  checkRingDuration();
-  checkManualButton();
-  checkOfflineSchedule();
-  maintainWiFi();
-  unsigned long nowMs = millis();
-  if (WiFi.status() == WL_CONNECTED) {
-    syncNtpClock(false);
-    unsigned long pollInterval = (consecutivePollFails >= OFFLINE_FAIL_THRESHOLD)
-      ? OFFLINE_POLL_RETRY_MS
-      : (consecutivePollFails > 0 ? FAST_RETRY_INTERVAL_MS : POLL_INTERVAL_MS);
-    bool ranHeavySyncThisPass = false;
-    if (!firstPollAttempted || (nowMs - lastPollMs >= pollInterval)) {
-      firstPollAttempted = true;
-      lastPollMs = nowMs;
-      pollSchoolBell();
-      checkOfflineSchedule();
-    }
-    if (pendingAckCmdId.length() > 0 && !ringing && consecutivePollFails == 0) {
-      String ackId = pendingAckCmdId;
-      pendingAckCmdId = "";
-      sendCommandAck(ackId);
-      ranHeavySyncThisPass = true;
-    }
-    if (!ranHeavySyncThisPass && !ringing && consecutivePollFails == 0 && (lastHeartbeatMs == 0 || nowMs - lastHeartbeatMs >= HEARTBEAT_INTERVAL_MS)) {
-      lastHeartbeatMs = nowMs;
-      syncDeviceHeartbeat();
-      lastPresencePingMs = millis();
-      if (lastSyncedScheduleTs == 0.0 || !nvsVerified) {
-        pendingScheduleSync = true;
-      }
-      ranHeavySyncThisPass = true;
-    }
-    if (!ranHeavySyncThisPass && !ringing && pendingScheduleSync && consecutivePollFails == 0 && (lastSchedSyncTryMs == 0 || nowMs - lastSchedSyncTryMs >= 5000)) {
-      lastSchedSyncTryMs = nowMs;
-      syncOfflineScheduleCache();
-      lastPresencePingMs = millis();
-      ranHeavySyncThisPass = true;
-    }
-    if (!ranHeavySyncThisPass && consecutivePollFails == 0 && (nowMs - lastPresencePingMs >= PRESENCE_PING_INTERVAL_MS)) {
-      lastPresencePingMs = nowMs;
-      sendFastPresencePing();
-    }
-  }
-  checkRingDuration();
+  // All tasks run on dedicated Core 1 (hardwareControlTask) and Core 0 (networkSyncTask)
+  vTaskDelay(pdMS_TO_TICKS(10000));
 }`;
               return (
                 <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-950 text-slate-100 overflow-hidden">

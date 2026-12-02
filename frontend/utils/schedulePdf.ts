@@ -1,7 +1,6 @@
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { BellSchedule, SCHOOL_WEEKDAYS, SchoolConfig, WEEKDAYS, Weekday } from '../types';
-import { isOvernightTimeRange } from './scheduleTime';
 
 type JsPdfWithAutoTable = jsPDF & {
   lastAutoTable?: {
@@ -54,9 +53,7 @@ function getActiveDayColumns(schedules: BellSchedule[]): Weekday[] {
 function formatTimeRange(item: BellSchedule): string {
   const start = item.time || '--:--';
   const end = item.endTime && item.endTime !== item.time ? item.endTime : '';
-  return end
-    ? `${start} - ${end}${isOvernightTimeRange(start, end) ? ' (+1 day)' : ''}`
-    : start;
+  return end ? `${start} - ${end}` : start;
 }
 
 function renderSchoolHeader(
@@ -190,7 +187,12 @@ function renderSchoolSection(
       const timeRange = formatTimeRange(item);
       const pausedTag = item.enabled ? '' : ' (Paused)';
       if (isExam) {
-        const dateTag = item.examDate ? ` • ${item.examDate}` : '';
+        const startDate = item.examStartDate || item.examDate;
+        const endDate = item.examEndDate || item.examDate;
+        const dateTag =
+          startDate && endDate
+            ? ` • ${startDate} ${item.time} - ${endDate} ${item.endTime || item.time}`
+            : '';
         rowCells.push(`${timeRange}\n[EXAM${dateTag}] ${item.title}${pausedTag}`);
       } else {
         rowCells.push(`${timeRange}\n${item.title}${pausedTag}`);
@@ -287,7 +289,7 @@ function addPageFooters(doc: jsPDF): void {
 
 export function downloadSchoolSchedulePdf(school: SchoolConfig, schedules: BellSchedule[]): void {
   const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' }) as JsPdfWithAutoTable;
-  const generatedAt = new Date().toLocaleString();
+  const generatedAt = new Date().toLocaleString('en-GB', { hour12: false });
   renderSchoolSection(doc, school, schedules, generatedAt);
   addPageFooters(doc);
   const fileName = `${sanitizeFilename(school.schoolName)}_Calendar_Timetable.pdf`;
@@ -299,7 +301,7 @@ export function downloadAllSchoolsSchedulePdf(
 ): void {
   if (entries.length === 0) return;
   const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' }) as JsPdfWithAutoTable;
-  const generatedAt = new Date().toLocaleString();
+  const generatedAt = new Date().toLocaleString('en-GB', { hour12: false });
 
   entries.forEach((entry, idx) => {
     if (idx > 0) {

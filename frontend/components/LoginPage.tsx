@@ -86,6 +86,7 @@ export function LoginPage({ language, onNavigate, onLoginSuccess }: LoginPagePro
           src={LOGIN_STUDENTS_UNIFORM_IMAGE}
           alt="School students in crisp uniforms walking across a sunlit school campus courtyard"
           fallbackTitle="BellCraft Partner Schools"
+          priority
           className="w-full h-full object-cover object-center"
         />
       </div>
@@ -118,12 +119,27 @@ export function LoginPage({ language, onNavigate, onLoginSuccess }: LoginPagePro
             </p>
 
             {errorMessage && (
-              <div
-                role="alert"
-                className="mb-5 p-3.5 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 text-xs sm:text-sm text-red-800 dark:text-red-200"
-              >
-                {errorMessage}
-              </div>
+              errorMessage.toUpperCase().startsWith('LOCKED') ? (
+                <div
+                  role="alert"
+                  className="mb-5 p-4 rounded-xl bg-red-600/10 dark:bg-red-950/75 border-2 border-red-500 dark:border-red-600 text-red-900 dark:text-red-100 space-y-1.5"
+                >
+                  <div className="flex items-center gap-2 font-display font-bold text-sm sm:text-base text-red-700 dark:text-red-300 tracking-wide">
+                    <Lock className="w-4 h-4 shrink-0" />
+                    <span>{isRw ? 'LOCKED — SISITEMU IRAFUNZE' : 'SYSTEM LOCKED (OFF)'}</span>
+                  </div>
+                  <p className="text-xs sm:text-sm leading-relaxed">
+                    {errorMessage.replace(/^LOCKED:\s*/i, '')}
+                  </p>
+                </div>
+              ) : (
+                <div
+                  role="alert"
+                  className="mb-5 p-3.5 rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 text-xs sm:text-sm text-red-800 dark:text-red-200"
+                >
+                  {errorMessage}
+                </div>
+              )
             )}
 
             {resetSentNotice && (

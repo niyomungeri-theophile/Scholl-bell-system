@@ -15,6 +15,24 @@ const SCHOOLS_REGISTRY_PATH = path.resolve(DATA_DIR, 'schools-registry.json');
 const RTDB_BASE_URL = 'https://schoolbellsystem-8c6fe-default-rtdb.firebaseio.com';
 const WEEKDAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
 
+function scheduleDateTimeMs(date: string, time: string, timezoneOffsetMinutes: number): number | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) {
+    return null;
+  }
+  const [year, month, day] = date.split('-').map(Number);
+  const [hours, minutes] = time.split(':').map(Number);
+  const utcMs = Date.UTC(year, month - 1, day, hours, minutes);
+  const check = new Date(utcMs);
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return utcMs - timezoneOffsetMinutes * 60_000;
+}
+
 interface SyncedScheduleSlot {
   id: string;
   title: string;
@@ -25,6 +43,8 @@ interface SyncedScheduleSlot {
   durationSec: number;
   days: string[];
   examDate?: string;
+  examStartDate?: string;
+  examEndDate?: string;
   enabled: boolean;
 }
 
@@ -35,6 +55,7 @@ interface StoredHardwareCommand {
   tone: string;
   durationSec: number;
   triggerType: 'Automatic' | 'Manual' | 'Test';
+  singlePulse?: boolean;
   triggeredAtMs: number;
   expiresAtMs: number;
 }
@@ -53,6 +74,7 @@ interface StoredSchoolHardwareRecord {
   schoolName: string;
   activeProfile: 'Studying' | 'Exams';
   autoRingEnabled: boolean;
+  serviceLocked?: boolean;
   config: {
     deviceId: string;
     deviceKey: string;
@@ -61,6 +83,9 @@ interface StoredSchoolHardwareRecord {
     defaultDurationSec: number;
     timezoneOffsetMinutes: number;
     updatedAtMs: number;
+    keypadLockEnabled?: boolean;
+    keypadPinHash?: string;
+    keypadAutoLockSec?: number;
   };
   schedules: SyncedScheduleSlot[];
   command: StoredHardwareCommand | null;
@@ -258,72 +283,185 @@ async function mirrorCommandToFirebaseFeed(
 function evaluateAutomaticSchedules(): void {
   const nowMs = Date.now();
   hardwareStore.forEach((record) => {
-    if (!record.config.enabled || !record.autoRingEnabled) return;
-
     const tzOffsetMin = Number.isFinite(record.config.timezoneOffsetMinutes)
       ? record.config.timezoneOffsetMinutes
       : 120;
     const localDate = new Date(nowMs + tzOffsetMin * 60_000);
     const sec = localDate.getUTCSeconds();
-    if (sec > 3) return;
-
     const hh = String(localDate.getUTCHours()).padStart(2, '0');
     const mm = String(localDate.getUTCMinutes()).padStart(2, '0');
     const hhmm = `${hh}:${mm}`;
-    const formatDate = (date: Date) =>
-      `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}-${String(
-        date.getUTCDate()
-      ).padStart(2, '0')}`;
-    const todayISO = formatDate(localDate);
-    const previousDate = new Date(localDate);
-    previousDate.setUTCDate(previousDate.getUTCDate() - 1);
-    const isScheduledOnDate = (slot: SyncedScheduleSlot, date: Date) => {
-      if (slot.examDate) return slot.examDate === formatDate(date);
-      return slot.days.includes(WEEKDAY_NAMES[date.getUTCDay()]);
-    };
+    const todayISO = `${localDate.getUTCFullYear()}-${String(localDate.getUTCMonth() + 1).padStart(
+      2,
+      '0'
+    )}-${String(localDate.getUTCDate()).padStart(2, '0')}`;
+    const todayWeekday = WEEKDAY_NAMES[localDate.getUTCDay()];
 
-    const matchingSlots = record.schedules.filter((slot) => slot.enabled);
+    const expiredSlots: SyncedScheduleSlot[] = [];
+    record.schedules = record.schedules.filter((slot) => {
+      if (slot.profile !== 'Exams') return true;
+      const endAtMs = scheduleDateTimeMs(
+        slot.examEndDate || slot.examDate || '',
+        slot.endTime || slot.time,
+        tzOffsetMin
+      );
+      if (endAtMs !== null && nowMs > endAtMs + 5_000) {
+        expiredSlots.push(slot);
+        return false;
+      }
+      return true;
+    });
+    if (expiredSlots.length > 0) {
+      expiredSlots.forEach((slot) => {
+        void fetch(
+          `${RTDB_BASE_URL}/schedules/${encodeURIComponent(record.schoolId)}/${encodeURIComponent(slot.id)}.json`,
+          { method: 'DELETE' }
+        ).catch(() => {});
+      });
+    }
+
+    if (record.serviceLocked || !record.config.enabled || !record.autoRingEnabled) return;
+
+    const matchingSlots = record.schedules.filter(
+      (slot) =>
+        slot.enabled &&
+        slot.profile === record.activeProfile &&
+        (slot.profile === 'Exams'
+          ? (() => {
+              const startAtMs = scheduleDateTimeMs(
+                slot.examStartDate || slot.examDate || '',
+                slot.time,
+                tzOffsetMin
+              );
+              const endAtMs = scheduleDateTimeMs(
+                slot.examEndDate || slot.examDate || '',
+                slot.endTime || slot.time,
+                tzOffsetMin
+              );
+              return (
+                startAtMs !== null &&
+                endAtMs !== null &&
+                nowMs >= startAtMs &&
+                nowMs <= endAtMs + 5_000
+              );
+            })()
+          : slot.days.includes(todayWeekday))
+    );
+
+    // Single bell per minute guard: if one activity ends at HH:MM and the next starts at HH:MM (e.g. 12:30),
+    // ring ONLY ONCE (5s total, never 5s + 5s = 10s), preferring the starting activity.
+    if (sec <= 3) {
+      const startSlot = matchingSlots.find((slot) => {
+        if (slot.profile === 'Exams') {
+          const startAtMs = scheduleDateTimeMs(
+            slot.examStartDate || slot.examDate || '',
+            slot.time,
+            tzOffsetMin
+          );
+          return startAtMs !== null && nowMs >= startAtMs && nowMs <= startAtMs + 5_000;
+        }
+        return (
+          slot.time === hhmm &&
+          (!slot.endTime || slot.endTime <= slot.time || hhmm < slot.endTime)
+        );
+      });
+      const endSlot = startSlot
+        ? undefined
+        : matchingSlots.find((slot) => {
+            if (slot.profile === 'Exams') {
+              const endAtMs = scheduleDateTimeMs(
+                slot.examEndDate || slot.examDate || '',
+                slot.endTime || slot.time,
+                tzOffsetMin
+              );
+              return endAtMs !== null && nowMs >= endAtMs && nowMs <= endAtMs + 5_000;
+            }
+            return Boolean(
+              slot.endTime && slot.endTime === hhmm && slot.endTime !== slot.time
+            );
+          });
+      const chosenSlot = startSlot ?? endSlot;
+      const chosenExamStartMs =
+        chosenSlot?.profile === 'Exams'
+          ? scheduleDateTimeMs(
+              startSlot
+                ? chosenSlot.examStartDate || chosenSlot.examDate || ''
+                : chosenSlot.examEndDate || chosenSlot.examDate || '',
+              startSlot ? chosenSlot.time : chosenSlot.endTime || chosenSlot.time,
+              tzOffsetMin
+            )
+          : null;
+      const minuteDedupeKey =
+        chosenSlot?.profile === 'Exams'
+          ? `${record.schoolId}-${chosenSlot.id}-${startSlot ? 'start' : 'end'}-${chosenExamStartMs}`
+          : `${record.schoolId}-${todayISO}-min-${hhmm}`;
+
+      if (chosenSlot && !firedMinuteKeys.has(minuteDedupeKey)) {
+        firedMinuteKeys.add(minuteDedupeKey);
+        if (firedMinuteKeys.size > 2000) {
+          firedMinuteKeys.clear();
+          firedMinuteKeys.add(minuteDedupeKey);
+        }
+        const titleToRing = startSlot ? chosenSlot.title : `${chosenSlot.title} (End)`;
+        const durationSec = Math.min(
+          60,
+          Math.max(1, Number(chosenSlot.durationSec || record.config.defaultDurationSec || 5))
+        );
+        const command: StoredHardwareCommand = {
+          commandId: `auto-${minuteDedupeKey}`
+            .replace(/[^a-zA-Z0-9_-]/g, '')
+            .slice(0, 80),
+          ringNow: true,
+          title: titleToRing,
+          tone: chosenSlot.tone || 'brass-bell',
+          durationSec,
+          triggerType: 'Automatic',
+          triggeredAtMs: nowMs,
+          expiresAtMs: nowMs + durationSec * 1000,
+        };
+        record.command = command;
+        schedulePersistHardware();
+        markSchoolDevicesPushed(record.schoolId, nowMs);
+        void mirrorCommandToFirebaseFeed(record.config.deviceKey, command);
+      }
+    }
 
     matchingSlots.forEach((slot) => {
-      let titleToRing: string | null = null;
-      let dedupeKey: string | null = null;
-      const overnight = Boolean(slot.endTime && slot.endTime < slot.time);
-      const startsToday = isScheduledOnDate(slot, localDate);
-      const endsToday = isScheduledOnDate(slot, overnight ? previousDate : localDate);
+      if (slot.profile !== 'Exams' || !slot.time || !slot.endTime) return;
+      const startAtMs = scheduleDateTimeMs(
+        slot.examStartDate || slot.examDate || '',
+        slot.time,
+        tzOffsetMin
+      );
+      const endAtMs = scheduleDateTimeMs(
+        slot.examEndDate || slot.examDate || '',
+        slot.endTime,
+        tzOffsetMin
+      );
+      if (startAtMs === null || endAtMs === null || endAtMs <= startAtMs) return;
+      const halfwayAtMs = startAtMs + Math.floor((endAtMs - startAtMs) / 2);
+      if (nowMs < halfwayAtMs || nowMs > halfwayAtMs + 5_000) return;
 
-      if (startsToday && slot.time === hhmm) {
-        titleToRing = slot.title;
-        dedupeKey = `${record.schoolId}-${todayISO}-${slot.id}-start-${hhmm}`;
-      } else if (
-        endsToday &&
-        slot.endTime &&
-        slot.endTime === hhmm &&
-        slot.endTime !== slot.time
-      ) {
-        titleToRing = `${slot.title} (End)`;
-        dedupeKey = `${record.schoolId}-${todayISO}-${slot.id}-end-${hhmm}`;
-      }
-
-      if (!titleToRing || !dedupeKey || firedMinuteKeys.has(dedupeKey)) return;
+      const dedupeKey = `${record.schoolId}-${slot.id}-half-${halfwayAtMs}`;
+      if (firedMinuteKeys.has(dedupeKey)) return;
       firedMinuteKeys.add(dedupeKey);
       if (firedMinuteKeys.size > 2000) {
         firedMinuteKeys.clear();
         firedMinuteKeys.add(dedupeKey);
       }
 
-      const durationSec = Math.min(
-        60,
-        Math.max(1, Number(slot.durationSec || record.config.defaultDurationSec || 5))
-      );
       const command: StoredHardwareCommand = {
-        commandId: `cmd-${nowMs}-${Math.random().toString(36).slice(2, 8)}`,
+        commandId: `auto-${dedupeKey}`
+          .replace(/[^a-zA-Z0-9_-]/g, '')
+          .slice(0, 80),
         ringNow: true,
-        title: titleToRing,
+        title: `${slot.title} (1/2 Time)`,
         tone: slot.tone || 'brass-bell',
-        durationSec,
+        durationSec: 1,
         triggerType: 'Automatic',
+        singlePulse: true,
         triggeredAtMs: nowMs,
-        expiresAtMs: nowMs + durationSec * 1000,
+        expiresAtMs: nowMs + 1000,
       };
 
       record.command = command;
@@ -651,9 +789,10 @@ async function startServer() {
 
     // Strict per-school isolation: only ever read hardwareStore for this device's exact linked schoolId
     const record = hardwareStore.get(device.schoolId);
+    const serviceLocked = Boolean(record?.serviceLocked);
     const cmd = record?.command || null;
     const activeRing = Boolean(
-      record && record.config.enabled && cmd && cmd.ringNow && nowMs < cmd.expiresAtMs
+      !serviceLocked && record && record.config.enabled && cmd && cmd.ringNow && nowMs < cmd.expiresAtMs
     );
 
     if (record) {
@@ -672,6 +811,7 @@ async function startServer() {
       chipId: device.chipId,
       schoolId: device.schoolId,
       schoolName: device.schoolName || record?.schoolName || 'Assigned School',
+      serviceLocked,
       autoRingEnabled: record?.autoRingEnabled ?? true,
       activeProfile: record?.activeProfile ?? 'Studying',
       relayPin: typeof device.relayPin === 'number' ? device.relayPin : record?.config.relayPin ?? 2,
@@ -681,6 +821,7 @@ async function startServer() {
       tone: cmd?.tone || 'brass-bell',
       durationSec: cmd?.durationSec || record?.config.defaultDurationSec || 5,
       triggerType: cmd?.triggerType || 'Automatic',
+      singlePulse: Boolean(cmd?.singlePulse),
       remainingMs: activeRing && cmd ? Math.max(0, cmd.expiresAtMs - nowMs) : 0,
       serverTimeMs: nowMs,
     });
@@ -727,6 +868,18 @@ async function startServer() {
         ? Number(body.config?.timezoneOffsetMinutes)
         : existing?.config.timezoneOffsetMinutes ?? 120,
       updatedAtMs: nowMs,
+      keypadLockEnabled:
+        typeof body.config?.keypadLockEnabled === 'boolean'
+          ? body.config.keypadLockEnabled
+          : existing?.config.keypadLockEnabled ?? false,
+      ...(typeof body.config?.keypadPinHash === 'string' && body.config.keypadPinHash.length === 64
+        ? { keypadPinHash: body.config.keypadPinHash }
+        : existing?.config.keypadPinHash
+        ? { keypadPinHash: existing.config.keypadPinHash }
+        : {}),
+      keypadAutoLockSec: Number.isFinite(Number(body.config?.keypadAutoLockSec))
+        ? Math.max(15, Math.min(600, Math.round(Number(body.config?.keypadAutoLockSec))))
+        : existing?.config.keypadAutoLockSec ?? 45,
     };
 
     const nextSchedules: SyncedScheduleSlot[] = Array.isArray(body.schedules)
@@ -740,9 +893,16 @@ async function startServer() {
           durationSec: Math.max(1, Math.min(60, Number(s.durationSec ?? 5))),
           days: Array.isArray(s.days) ? s.days.map(String) : ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'],
           examDate: typeof s.examDate === 'string' ? s.examDate : '',
+          examStartDate: typeof s.examStartDate === 'string' ? s.examStartDate : (typeof s.examDate === 'string' ? s.examDate : ''),
+          examEndDate: typeof s.examEndDate === 'string' ? s.examEndDate : (typeof s.examDate === 'string' ? s.examDate : ''),
           enabled: Boolean(s.enabled ?? true),
         }))
       : existing?.schedules || [];
+
+    const serviceLocked =
+      typeof body.serviceLocked === 'boolean'
+        ? body.serviceLocked
+        : Boolean(existing?.serviceLocked ?? false);
 
     const record: StoredSchoolHardwareRecord = {
       schoolId,
@@ -752,9 +912,21 @@ async function startServer() {
         typeof body.autoRingEnabled === 'boolean'
           ? body.autoRingEnabled
           : existing?.autoRingEnabled ?? true,
+      serviceLocked,
       config: nextConfig,
       schedules: nextSchedules,
-      command: existing?.command ?? null,
+      command: serviceLocked
+        ? {
+            commandId: `stop-lock-${nowMs}`,
+            ringNow: false,
+            title: 'SYSTEM LOCKED',
+            tone: 'brass-bell',
+            durationSec: 0,
+            triggerType: 'Manual',
+            triggeredAtMs: nowMs,
+            expiresAtMs: nowMs,
+          }
+        : existing?.command ?? null,
       status: existing?.status ?? {
         lastHeartbeatMs: null,
         relayState: 'IDLE',
@@ -770,12 +942,20 @@ async function startServer() {
   app.post('/api/hardware/:schoolId/command', (req, res) => {
     const schoolId = String(req.params.schoolId || '').trim();
     const record = hardwareStore.get(schoolId);
+    if (record?.serviceLocked) {
+      res.status(403).json({
+        ok: false,
+        error: 'LOCKED: School service is suspended until turned back ON.',
+      });
+      return;
+    }
     const body = (req.body || {}) as {
       commandId?: string;
       title?: string;
       tone?: string;
       durationSec?: number;
       triggerType?: 'Automatic' | 'Manual' | 'Test';
+      singlePulse?: boolean;
       deviceKey?: string;
     };
 
@@ -796,6 +976,7 @@ async function startServer() {
         body.triggerType === 'Manual' || body.triggerType === 'Test'
           ? body.triggerType
           : 'Automatic',
+      ...(body.singlePulse ? { singlePulse: true } : {}),
       triggeredAtMs: nowMs,
       expiresAtMs: nowMs + durationSec * 1000,
     };
@@ -879,9 +1060,10 @@ async function startServer() {
     }
 
     const nowMs = Date.now();
+    const serviceLocked = Boolean(record.serviceLocked);
     const cmd = record.command;
     const activeRing = Boolean(
-      record.config.enabled && cmd && cmd.ringNow && nowMs < cmd.expiresAtMs
+      !serviceLocked && record.config.enabled && cmd && cmd.ringNow && nowMs < cmd.expiresAtMs
     );
 
     record.status = {
@@ -898,7 +1080,8 @@ async function startServer() {
       schoolId: record.schoolId,
       schoolName: record.schoolName,
       deviceId: record.config.deviceId,
-      hardwareEnabled: record.config.enabled,
+      serviceLocked,
+      hardwareEnabled: serviceLocked ? false : record.config.enabled,
       autoRingEnabled: record.autoRingEnabled,
       activeProfile: record.activeProfile,
       relayPin: record.config.relayPin,
@@ -908,12 +1091,16 @@ async function startServer() {
       tone: cmd?.tone || 'brass-bell',
       durationSec: cmd?.durationSec || record.config.defaultDurationSec,
       triggerType: cmd?.triggerType || 'Automatic',
+      singlePulse: Boolean(cmd?.singlePulse),
       triggeredAtMs: cmd?.triggeredAtMs || 0,
       expiresAtMs: cmd?.expiresAtMs || 0,
       remainingMs: activeRing && cmd ? Math.max(0, cmd.expiresAtMs - nowMs) : 0,
       serverTimeMs: nowMs,
       timezoneOffsetMinutes: record.config.timezoneOffsetMinutes,
-      schedules: record.schedules.filter((s) => s.enabled),
+      keypadLockEnabled: Boolean(record.config.keypadLockEnabled ?? false),
+      keypadPinHash: record.config.keypadPinHash || '',
+      keypadAutoLockSec: record.config.keypadAutoLockSec ?? 45,
+      schedules: record.schedules.filter((s) => s.enabled && s.profile === record.activeProfile),
     });
   });
 

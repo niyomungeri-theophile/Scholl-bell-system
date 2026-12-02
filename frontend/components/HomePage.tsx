@@ -143,6 +143,7 @@ export function HomePage({ activePage, user, language, onNavigate }: HomePagePro
               src={activeCenterPhoto.imageSrc}
               alt={activeCenterPhoto.imageAlt}
               fallbackTitle={activeCenterPhoto.title}
+              priority
               className="w-full h-full object-cover"
             />
           </div>
@@ -346,7 +347,7 @@ export function HomePage({ activePage, user, language, onNavigate }: HomePagePro
                       <span>{item.tag || 'Promotion'}</span>
                     </span>
                     <span className="font-mono text-[11px] text-slate-400">
-                      {new Date(item.createdAtMs).toLocaleDateString()}
+                      {new Date(item.createdAtMs).toLocaleDateString('en-GB')}
                     </span>
                   </div>
                   <h3 className="font-display text-lg font-bold text-slate-900 dark:text-white mb-2">

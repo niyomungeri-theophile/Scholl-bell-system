@@ -77,7 +77,8 @@ function playTonePartial(
 export function playSchoolBell(
   tone: BellTone,
   volumePercent = 80,
-  onComplete?: () => void
+  onComplete?: () => void,
+  options?: { profile?: 'Studying' | 'Exam' }
 ): void {
   stopAllBells();
   const myGen = playGeneration;
@@ -97,7 +98,14 @@ export function playSchoolBell(
     const vol = Math.min(1, Math.max(0.05, volumePercent / 100)) * 0.45;
     let totalMs = 2200;
 
-    if (tone === 'brass-bell') {
+    if (options?.profile === 'Exam') {
+      // Distinct 3-pulse Exam chime (3 rhythmic rings with clear spacing)
+      [0, 1.35, 2.7].forEach((offset) => {
+        playTonePartial(ctx, 783.99, offset, 0.95, vol * 0.8, 'sine');
+        playTonePartial(ctx, 1174.66, offset, 0.75, vol * 0.4, 'triangle');
+      });
+      totalMs = 4200;
+    } else if (tone === 'brass-bell') {
       // Classic resonant brass school bell with rich harmonic strike + repeat
       const strike = (offset: number) => {
         playTonePartial(ctx, 587.33, offset, 2.2, vol * 0.85, 'sine');

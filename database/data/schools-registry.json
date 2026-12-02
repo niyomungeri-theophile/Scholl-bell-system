@@ -22,5 +22,17 @@
     "schoolName": "BENJAMIN",
     "campusLocation": "Kigali city",
     "primaryEmail": "benjamin@gmail.com"
+  },
+  "school-80bce749f50d": {
+    "id": "school-80bce749f50d",
+    "schoolName": "ST GOSEPH  NYAMIRAMBO",
+    "campusLocation": "NYAMIRAMBO",
+    "primaryEmail": "ishimwejeanluc10@gmail.com"
+  },
+  "school-bf46a51c6734": {
+    "id": "school-bf46a51c6734",
+    "schoolName": "École secondaire de l' Assomption de Birambo (ESAB)",
+    "campusLocation": "Katongi",
+    "primaryEmail": null
   }
 }

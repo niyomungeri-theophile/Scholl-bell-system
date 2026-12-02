@@ -6,9 +6,16 @@ interface CampusImageProps {
   alt: string;
   fallbackTitle: string;
   className?: string;
+  priority?: boolean;
 }
 
-export function CampusImage({ src, alt, fallbackTitle, className = '' }: CampusImageProps) {
+export function CampusImage({
+  src,
+  alt,
+  fallbackTitle,
+  className = '',
+  priority = false,
+}: CampusImageProps) {
   const [failed, setFailed] = useState(false);
 
   if (failed) {
@@ -28,7 +35,9 @@ export function CampusImage({ src, alt, fallbackTitle, className = '' }: CampusI
     <img
       src={src}
       alt={alt}
-      referrerPolicy="no-referrer"
+      loading={priority ? 'eager' : 'lazy'}
+      decoding="async"
+      fetchPriority={priority ? 'high' : 'auto'}
       onError={() => setFailed(true)}
       className={className}
     />

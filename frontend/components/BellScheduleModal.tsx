@@ -10,7 +10,7 @@ import {
   WEEKDAYS,
   Weekday,
 } from '../types';
-import { isOvernightTimeRange } from '../utils/scheduleTime';
+import { formatElapsedDuration, parseLocalDateTimeMs } from '../utils/scheduleDateTime';
 
 interface BellScheduleModalProps {
   isOpen: boolean;
@@ -54,6 +54,7 @@ export function BellScheduleModal({
   const [time, setTime] = useState('08:00');
   const [endTime, setEndTime] = useState('09:00');
   const [examDate, setExamDate] = useState<string>(() => getTodayLocalISO());
+  const [examEndDate, setExamEndDate] = useState<string>(() => getTodayLocalISO());
   const [days, setDays] = useState<Weekday[]>(SCHOOL_WEEKDAYS);
   const [teacherName, setTeacherName] = useState('');
   const [enabled, setEnabled] = useState(true);
@@ -68,6 +69,7 @@ export function BellScheduleModal({
       setTime(editingItem.time);
       setEndTime(editingItem.endTime || editingItem.time);
       setExamDate(editingItem.examDate || (editingItem.profile === 'Exams' ? getTodayLocalISO() : ''));
+      setExamEndDate(editingItem.examEndDate || editingItem.examDate || (editingItem.profile === 'Exams' ? getTodayLocalISO() : ''));
       setDays(editingItem.days.length > 0 ? editingItem.days : SCHOOL_WEEKDAYS);
       setTeacherName(editingItem.teacherName || '');
       setEnabled(editingItem.enabled);
@@ -79,6 +81,7 @@ export function BellScheduleModal({
       setTime('08:00');
       setEndTime('09:00');
       setExamDate(defaultProfile === 'Exams' ? todayISO : '');
+      setExamEndDate(defaultProfile === 'Exams' ? todayISO : '');
       setDays(defaultProfile === 'Exams' ? [todayDay] : SCHOOL_WEEKDAYS);
       setTeacherName('');
       setEnabled(true);
@@ -93,6 +96,7 @@ export function BellScheduleModal({
     if (nextProfile === 'Exams') {
       const targetDate = examDate || getTodayLocalISO();
       setExamDate(targetDate);
+      setExamEndDate((prev) => prev || targetDate);
       const day = weekdayFromDateISO(targetDate);
       if (day) setDays([day]);
     } else if (days.length === 0) {
@@ -102,6 +106,7 @@ export function BellScheduleModal({
 
   const handleExamDateChange = (nextDate: string) => {
     setExamDate(nextDate);
+    if (!examEndDate || examEndDate < nextDate) setExamEndDate(nextDate);
     const day = weekdayFromDateISO(nextDate);
     if (day) {
       setDays([day]);
@@ -109,11 +114,6 @@ export function BellScheduleModal({
   };
 
   const toggleDay = (day: Weekday) => {
-    if (profile === 'Exams') {
-      setExamDate('');
-      setDays((prev) => (prev.includes(day) ? prev.filter((d) => d !== day) : [...prev, day]));
-      return;
-    }
     setDays((prev) => (prev.includes(day) ? prev.filter((d) => d !== day) : [...prev, day]));
   };
 
@@ -136,8 +136,8 @@ export function BellScheduleModal({
       return;
     }
 
-    if (endTime === time) {
-      setErrorMsg('End time must be different from start time.');
+    if (profile === 'Studying' && endTime <= time) {
+      setErrorMsg('End time must be after start time.');
       return;
     }
 
@@ -145,35 +145,36 @@ export function BellScheduleModal({
     const nowHHMM = getCurrentLocalHHMM();
 
     if (profile === 'Exams') {
-      if (examDate && !DATE_PATTERN.test(examDate)) {
-        setErrorMsg('Please select a valid exam date.');
+      if (!DATE_PATTERN.test(examDate) || !DATE_PATTERN.test(examEndDate)) {
+        setErrorMsg('Please select valid exam start and end dates.');
         return;
       }
-      if (!examDate && days.length === 0) {
-        setErrorMsg('Select the exam date or at least one day for this exam.');
+      const startAtMs = parseLocalDateTimeMs(examDate, time);
+      const endAtMs = parseLocalDateTimeMs(examEndDate, endTime);
+      if (startAtMs === null || endAtMs === null) {
+        setErrorMsg('Enter valid exam start and end date-times.');
         return;
       }
-      if (enabled && examDate) {
-        if (examDate < todayISO) {
-          setErrorMsg(
-            `Expired exam date: ${examDate} has already passed (today is ${todayISO}). Choose today or a future date.`
-          );
-          return;
-        }
-        if (
-          examDate === todayISO &&
-          !isOvernightTimeRange(time, endTime) &&
-          endTime <= nowHHMM
-        ) {
-          setErrorMsg(
-            `Expired exam time: ${endTime} has already passed current time (${nowHHMM}). Choose a future time so expired activities do not trigger.`
-          );
-          return;
-        }
+      if (endAtMs <= startAtMs) {
+        setErrorMsg('Exam end date and time must be after its start date and time.');
+        return;
       }
-    } else if (days.length === 0) {
-      setErrorMsg('Select at least one day for this activity.');
-      return;
+      if (startAtMs <= Date.now()) {
+        setErrorMsg('Exam start date and time must be in the future.');
+        return;
+      }
+    } else {
+      if (days.length === 0) {
+        setErrorMsg('Select at least one day for this activity.');
+        return;
+      }
+      const todayWeekday = weekdayFromDateISO(todayISO);
+      if (todayWeekday && days.includes(todayWeekday) && endTime <= nowHHMM) {
+        setErrorMsg(
+          `This activity ends at ${endTime}, which has already passed today (${nowHHMM}). Choose a future time or another weekday.`
+        );
+        return;
+      }
     }
 
     const trimmedTeacher = teacherName.trim();
@@ -200,6 +201,8 @@ export function BellScheduleModal({
           durationSec: 5,
           days: resolvedDays,
           examDate: profile === 'Exams' ? examDate : '',
+          examStartDate: profile === 'Exams' ? examDate : '',
+          examEndDate: profile === 'Exams' ? examEndDate : '',
           teacherName: profile === 'Exams' ? trimmedTeacher.slice(0, MAX_TITLE_LEN) : '',
           enabled,
         },
@@ -304,58 +307,43 @@ export function BellScheduleModal({
             />
           </div>
 
-          {/* When the Exam Takes Place (Exam Date + Day) when profile === 'Exams' */}
+          {/* One continuous exam interval */}
           {profile === 'Exams' && (
-            <div className="space-y-3">
-              <div>
-                <div className="flex items-center justify-between gap-2 mb-1.5">
+            <div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
                   <label
                     htmlFor="exam-date"
                     className="block text-xs font-medium text-slate-700 dark:text-slate-300"
                   >
-                    Exam Date (When It Will Take Place)
+                    Exam Start Date
                   </label>
-                  {examDate && (
-                    <button
-                      type="button"
-                      onClick={() => setExamDate('')}
-                      className="text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer"
-                    >
-                      Clear Date
-                    </button>
-                  )}
+                  <input
+                    id="exam-date"
+                    type="date"
+                    min={getTodayLocalISO()}
+                    value={examDate}
+                    onChange={(e) => handleExamDateChange(e.target.value)}
+                    className="w-full mt-1.5 px-3.5 py-2.5 text-sm font-mono tabular-nums border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#060B19] text-slate-900 dark:text-white rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    required
+                  />
                 </div>
-                <input
-                  id="exam-date"
-                  type="date"
-                  value={examDate}
-                  onChange={(e) => handleExamDateChange(e.target.value)}
-                  className="w-full px-3.5 py-2.5 text-sm font-mono tabular-nums border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#060B19] text-slate-900 dark:text-white rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
-                />
-              </div>
-
-              <div>
-                <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-2">
-                  Exam Day
-                </span>
-                <div className="flex flex-wrap gap-2">
-                  {WEEKDAYS.map((day) => {
-                    const active = days.includes(day);
-                    return (
-                      <button
-                        key={day}
-                        type="button"
-                        onClick={() => toggleDay(day)}
-                        className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                          active
-                            ? 'bg-blue-600 border-blue-600 text-white'
-                            : 'bg-white dark:bg-[#060B19] border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-600'
-                        }`}
-                      >
-                        {day}
-                      </button>
-                    );
-                  })}
+                <div>
+                  <label
+                    htmlFor="exam-end-date"
+                    className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                  >
+                    Exam End Date
+                  </label>
+                  <input
+                    id="exam-end-date"
+                    type="date"
+                    min={examDate || getTodayLocalISO()}
+                    value={examEndDate}
+                    onChange={(e) => setExamEndDate(e.target.value)}
+                    className="w-full mt-1.5 px-3.5 py-2.5 text-sm font-mono tabular-nums border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#060B19] text-slate-900 dark:text-white rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    required
+                  />
                 </div>
               </div>
             </div>
@@ -373,17 +361,16 @@ export function BellScheduleModal({
               <input
                 id="bell-time"
                 type="text"
-                inputMode="numeric"
-                maxLength={5}
-                placeholder="23:00"
                 value={time}
                 onChange={(e) => setTime(e.target.value)}
+                inputMode="text"
+                placeholder="HH:MM"
+                maxLength={5}
+                pattern="([01][0-9]|2[0-3]):[0-5][0-9]"
+                title="Enter time in 24-hour HH:MM format, for example 13:30."
                 className="w-full px-3.5 py-2.5 text-sm font-mono tabular-nums border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#060B19] text-slate-900 dark:text-white rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
                 required
               />
-              <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-                24-hour time, e.g. 23:00 (11:00 PM)
-              </p>
             </div>
 
             <div>
@@ -396,43 +383,44 @@ export function BellScheduleModal({
               <input
                 id="bell-end-time"
                 type="text"
-                inputMode="numeric"
-                maxLength={5}
-                placeholder="23:00"
                 value={endTime}
                 onChange={(e) => setEndTime(e.target.value)}
+                inputMode="text"
+                placeholder="HH:MM"
+                maxLength={5}
+                pattern="([01][0-9]|2[0-3]):[0-5][0-9]"
+                title="Enter time in 24-hour HH:MM format, for example 13:30."
                 className="w-full px-3.5 py-2.5 text-sm font-mono tabular-nums border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#060B19] text-slate-900 dark:text-white rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
                 required
               />
             </div>
           </div>
           <p className="-mt-3 text-[11px] text-slate-500 dark:text-slate-400">
-            If the end time is earlier than the start time, it ends the next day (e.g. 23:00–00:01).
+            Enter time in 24-hour format (HH:MM), for example 13:30.
           </p>
 
           {(() => {
-            const todayISO = getTodayLocalISO();
             const nowHHMM = getCurrentLocalHHMM();
-            if (
-              profile === 'Exams' &&
-              examDate &&
-              (examDate < todayISO ||
-                (examDate === todayISO &&
-                  !isOvernightTimeRange(time, endTime) &&
-                  endTime <= nowHHMM))
-            ) {
-              return (
-                <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-200">
-                  Pre-flight time check: {examDate} ({time}–{endTime}) is already past current time ({nowHHMM}). Choose a future date/time before saving.
-                </div>
-              );
+            if (profile === 'Exams') {
+              const startAtMs = parseLocalDateTimeMs(examDate, time);
+              const endAtMs = parseLocalDateTimeMs(examEndDate, endTime);
+              if (startAtMs !== null && endAtMs !== null && endAtMs > startAtMs) {
+                return (
+                  <div className="space-y-1">
+                    <p className="text-xs font-medium text-slate-600 dark:text-slate-300">
+                      Continuous exam duration: {formatElapsedDuration(startAtMs, endAtMs)}
+                    </p>
+                    {startAtMs <= Date.now() && (
+                      <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                        The exam start date and time have already passed. Choose a future start.
+                      </p>
+                    )}
+                  </div>
+                );
+              }
+              return null;
             }
-            if (
-              profile === 'Studying' &&
-              TIME_PATTERN.test(endTime) &&
-              !isOvernightTimeRange(time, endTime) &&
-              endTime <= nowHHMM
-            ) {
+            if (profile === 'Studying' && TIME_PATTERN.test(endTime) && endTime <= nowHHMM) {
               return (
                 <p className="text-[11px] text-amber-700 dark:text-amber-300">
                   Note: {endTime} is already past today ({nowHHMM}) — it will not trigger today, and will ring on the next scheduled weekday.

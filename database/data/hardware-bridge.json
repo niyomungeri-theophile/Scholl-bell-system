@@ -4,6 +4,7 @@
     "schoolName": "RP TUMBA COLLAGE",
     "activeProfile": "Exams",
     "autoRingEnabled": true,
+    "serviceLocked": false,
     "config": {
       "deviceId": "HW-EA07CA",
       "deviceKey": "bc_hw_b3aff2c36378403c91d569e1",
@@ -11,7 +12,10 @@
       "relayPin": 2,
       "defaultDurationSec": 5,
       "timezoneOffsetMinutes": 120,
-      "updatedAtMs": 1795614624979
+      "updatedAtMs": 1796243478310,
+      "keypadLockEnabled": true,
+      "keypadPinHash": "f9affbee446fdea521f41ee9e70a1f05f68988fe7d8debb5db05b39e73cdd58b",
+      "keypadAutoLockSec": 60
     },
     "schedules": [
       {
@@ -30,7 +34,9 @@
           "Fri"
         ],
         "examDate": "",
-        "enabled": true
+        "examStartDate": "",
+        "examEndDate": "",
+        "enabled": false
       },
       {
         "id": "-P7Df9M94RsYiYQxEqbf",
@@ -48,7 +54,9 @@
           "Fri"
         ],
         "examDate": "",
-        "enabled": true
+        "examStartDate": "",
+        "examEndDate": "",
+        "enabled": false
       },
       {
         "id": "-P7G6_KFPwrfu6sJbFzW",
@@ -66,13 +74,15 @@
           "Fri"
         ],
         "examDate": "",
-        "enabled": true
+        "examStartDate": "",
+        "examEndDate": "",
+        "enabled": false
       },
       {
         "id": "-P7Df_X9z5KRB0cZ_o_v",
         "title": "Wash the dishes.",
         "time": "08:00",
-        "endTime": "08:30",
+        "endTime": "08:28",
         "profile": "Studying",
         "tone": "brass-bell",
         "durationSec": 5,
@@ -84,13 +94,49 @@
           "Fri"
         ],
         "examDate": "",
+        "examStartDate": "",
+        "examEndDate": "",
+        "enabled": true
+      },
+      {
+        "id": "-P7J9VjZPBL17t_louJJ",
+        "title": "morning weka up",
+        "time": "08:00",
+        "endTime": "09:00",
+        "profile": "Studying",
+        "tone": "brass-bell",
+        "durationSec": 5,
+        "days": [
+          "Sat",
+          "Sun"
+        ],
+        "examDate": "",
+        "examStartDate": "",
+        "examEndDate": "",
+        "enabled": true
+      },
+      {
+        "id": "-P7J9pvKrQmT5ZtDX4Y1",
+        "title": "morning assemble",
+        "time": "09:00",
+        "endTime": "09:30",
+        "profile": "Studying",
+        "tone": "brass-bell",
+        "durationSec": 5,
+        "days": [
+          "Sat",
+          "Sun"
+        ],
+        "examDate": "",
+        "examStartDate": "",
+        "examEndDate": "",
         "enabled": true
       },
       {
         "id": "-P7Dfm9Yt92I_qlGdot6",
         "title": "start kooking",
         "time": "09:24",
-        "endTime": "10:58",
+        "endTime": "12:00",
         "profile": "Studying",
         "tone": "brass-bell",
         "durationSec": 5,
@@ -102,6 +148,25 @@
           "Fri"
         ],
         "examDate": "",
+        "examStartDate": "",
+        "examEndDate": "",
+        "enabled": true
+      },
+      {
+        "id": "-P7JA5rKOy0-nrtcJQ2G",
+        "title": "Travail school",
+        "time": "09:30",
+        "endTime": "11:30",
+        "profile": "Studying",
+        "tone": "brass-bell",
+        "durationSec": 5,
+        "days": [
+          "Sat",
+          "Sun"
+        ],
+        "examDate": "",
+        "examStartDate": "",
+        "examEndDate": "",
         "enabled": true
       },
       {
@@ -120,6 +185,8 @@
           "Fri"
         ],
         "examDate": "",
+        "examStartDate": "",
+        "examEndDate": "",
         "enabled": true
       },
       {
@@ -138,38 +205,91 @@
           "Fri"
         ],
         "examDate": "",
+        "examStartDate": "",
+        "examEndDate": "",
         "enabled": true
       },
       {
-        "id": "-P7DgeH9TB5RUq3Fks82",
-        "title": "Starting kooking evening",
-        "time": "15:30",
-        "endTime": "17:50",
+        "id": "-P7JAXianGAOqISLCJBp",
+        "title": "luch time series A",
+        "time": "13:00",
+        "endTime": "13:45",
         "profile": "Studying",
         "tone": "brass-bell",
         "durationSec": 5,
         "days": [
-          "Mon",
-          "Tue",
-          "Wed",
-          "Thu",
-          "Fri"
+          "Sat",
+          "Sun"
         ],
         "examDate": "",
+        "examStartDate": "",
+        "examEndDate": "",
         "enabled": true
       },
       {
-        "id": "-P7Gx9k8CxNhcb0fzBTl",
+        "id": "-P7JAihJ038KhOgJlasn",
+        "title": "luch time series B",
+        "time": "13:30",
+        "endTime": "14:00",
+        "profile": "Studying",
+        "tone": "brass-bell",
+        "durationSec": 5,
+        "days": [
+          "Sat",
+          "Sun"
+        ],
+        "examDate": "",
+        "examStartDate": "",
+        "examEndDate": "",
+        "enabled": true
+      },
+      {
+        "id": "-P7JBTfLVsnVKWjdOgHa",
+        "title": "CLOUBE S",
+        "time": "14:00",
+        "endTime": "17:00",
+        "profile": "Studying",
+        "tone": "brass-bell",
+        "durationSec": 5,
+        "days": [
+          "Wed",
+          "Sat"
+        ],
+        "examDate": "",
+        "examStartDate": "",
+        "examEndDate": "",
+        "enabled": true
+      },
+      {
+        "id": "-P7qtO2Yka7x_ssKXky-",
         "title": "english",
-        "time": "15:50",
-        "endTime": "15:52",
+        "time": "16:45",
+        "endTime": "17:00",
         "profile": "Exams",
         "tone": "gentle-tone",
         "durationSec": 5,
         "days": [
           "Wed"
         ],
-        "examDate": "2026-11-25",
+        "examDate": "2026-12-02",
+        "examStartDate": "2026-12-02",
+        "examEndDate": "2026-12-13",
+        "enabled": true
+      },
+      {
+        "id": "-P7r2d4JXMel7s2GmS97",
+        "title": "english",
+        "time": "18:00",
+        "endTime": "09:00",
+        "profile": "Exams",
+        "tone": "gentle-tone",
+        "durationSec": 5,
+        "days": [
+          "Wed"
+        ],
+        "examDate": "2026-12-02",
+        "examStartDate": "2026-12-02",
+        "examEndDate": "2027-12-02",
         "enabled": true
       },
       {
@@ -188,13 +308,15 @@
           "Fri"
         ],
         "examDate": "",
+        "examStartDate": "",
+        "examEndDate": "",
         "enabled": true
       },
       {
         "id": "-P7Dhg4fRom0JaTsotG-",
         "title": "leraxing time",
         "time": "19:30",
-        "endTime": "19:59",
+        "endTime": "20:40",
         "profile": "Studying",
         "tone": "brass-bell",
         "durationSec": 5,
@@ -206,12 +328,14 @@
           "Fri"
         ],
         "examDate": "",
+        "examStartDate": "",
+        "examEndDate": "",
         "enabled": true
       },
       {
         "id": "-P7Di0uxSgnD2W86zofP",
         "title": "Sleeping time",
-        "time": "20:00",
+        "time": "20:03",
         "endTime": "04:59",
         "profile": "Studying",
         "tone": "brass-bell",
@@ -224,24 +348,26 @@
           "Fri"
         ],
         "examDate": "",
+        "examStartDate": "",
+        "examEndDate": "",
         "enabled": true
       }
     ],
     "command": {
-      "commandId": "auto-school-50813aea07ca-2026-11-25--P7Gx9k8CxNhcb0fzBTl-end-1552",
+      "commandId": "cmd-1796228917912-qcjv72",
       "ringNow": true,
-      "title": "english (End)",
-      "tone": "gentle-tone",
+      "title": "ESP32 Test Ring (BC-ESP-0610)",
+      "tone": "brass-bell",
       "durationSec": 5,
-      "triggerType": "Automatic",
-      "triggeredAtMs": 1795614720859,
-      "expiresAtMs": 1795614725859
+      "triggerType": "Test",
+      "triggeredAtMs": 1796228917913,
+      "expiresAtMs": 1796228922913
     },
     "status": {
       "lastHeartbeatMs": null,
       "relayState": "IDLE"
     },
-    "lastSyncedAtMs": 1795614624979
+    "lastSyncedAtMs": 1796243478310
   },
   "school-kigali": {
     "schoolId": "school-kigali",
@@ -310,6 +436,7 @@
     "schoolName": "MUSAMBIRA",
     "activeProfile": "Studying",
     "autoRingEnabled": false,
+    "serviceLocked": true,
     "config": {
       "deviceId": "HW-FD93AD",
       "deviceKey": "bc_hw_cd0b05c04b884cdeb5dd7695",
@@ -317,7 +444,10 @@
       "relayPin": 2,
       "defaultDurationSec": 5,
       "timezoneOffsetMinutes": 120,
-      "updatedAtMs": 1795441501723
+      "updatedAtMs": 1796217742642,
+      "keypadLockEnabled": true,
+      "keypadPinHash": "2ccbb431d9cd81680dd0ec18aa2686d3f5666420bb18dc05ebb7adbda5e3577c",
+      "keypadAutoLockSec": 45
     },
     "schedules": [
       {
@@ -336,14 +466,25 @@
           "Fri"
         ],
         "examDate": "",
+        "examStartDate": "",
+        "examEndDate": "",
         "enabled": true
       }
     ],
-    "command": null,
+    "command": {
+      "commandId": "stop-lock-1796217742642",
+      "ringNow": false,
+      "title": "SYSTEM LOCKED",
+      "tone": "brass-bell",
+      "durationSec": 0,
+      "triggerType": "Manual",
+      "triggeredAtMs": 1796217742642,
+      "expiresAtMs": 1796217742642
+    },
     "status": {
       "lastHeartbeatMs": null,
       "relayState": "IDLE"
     },
-    "lastSyncedAtMs": 1795441501723
+    "lastSyncedAtMs": 1796217742642
   }
 }

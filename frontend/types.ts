@@ -57,6 +57,8 @@ export interface HardwareCommand {
   tone: BellTone;
   durationSec: number;
   triggerType: 'Automatic' | 'Manual' | 'Test';
+  profile?: ScheduleProfile;
+  singlePulse?: boolean;
   triggeredAtMs: number;
   expiresAtMs: number;
 }
@@ -79,6 +81,11 @@ export interface SchoolHardwareConfig {
   defaultDurationSec: number;
   timezoneOffsetMinutes: number;
   updatedAtMs: number;
+  keypadLockEnabled?: boolean;
+  keypadPinHash?: string;
+  keypadPinLength?: number;
+  keypadAutoLockSec?: number;
+  keypadUpdatedAtMs?: number;
 }
 
 export interface SchoolHardwareState {
@@ -110,6 +117,10 @@ export interface Esp32Device {
   nvsSaved?: boolean | null;
   espClockStamp?: string | null;
   espTimezoneOffsetMin?: number | null;
+  hardwareManualMode?: boolean | null;
+  keypadLocked?: boolean | null;
+  hwModeActionId?: string | null;
+  hwModeChangedAtMs?: number | null;
 }
 
 export interface SchoolConfig {
@@ -119,7 +130,11 @@ export interface SchoolConfig {
   campusLocation: string;
   activeProfile: ScheduleProfile;
   autoRingEnabled: boolean;
+  modeActionId?: string;
+  modeActionAtMs?: number | null;
   masterVolume: number;
+  serviceLocked?: boolean;
+  serviceLockedAtMs?: number | null;
   scheduleCount?: number;
   userCount?: number;
   primaryEmail?: string;
@@ -138,6 +153,8 @@ export interface BellSchedule {
   durationSec: number;
   days: Weekday[];
   examDate?: string; // Optional YYYY-MM-DD date for Exams
+  examStartDate?: string; // YYYY-MM-DD start date for Exams
+  examEndDate?: string; // YYYY-MM-DD end date for Exams
   teacherName?: string;
   enabled: boolean;
 }

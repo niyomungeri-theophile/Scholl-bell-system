@@ -14,7 +14,7 @@ import {
   verifyBeforeUpdateEmail,
   type User,
 } from 'firebase/auth';
-import { get, goOnline, limitToLast, onValue, push, query, ref, remove, set, update } from 'firebase/database';
+import { get, goOnline, limitToLast, onValue, push, query, ref, remove, serverTimestamp, set, update } from 'firebase/database';
 import {
   auth,
   firebaseConfig,
@@ -48,6 +48,7 @@ import {
   WEEKDAYS,
   Weekday,
 } from '../types';
+import { parseLocalDateTimeMs } from '../utils/scheduleDateTime';
 
 const COMPANY_ADMIN_EMAIL = 'niyomungeritheophile02@gmail.com';
 const CACHE_PREFIX = 'bellcraft_cache_v1';
@@ -222,6 +223,19 @@ function normalizeHardwareState(schoolId: string, raw: unknown): SchoolHardwareS
       ? Number(cfgRaw.timezoneOffsetMinutes)
       : 120,
     updatedAtMs: Number(cfgRaw.updatedAtMs ?? Date.now()),
+    keypadLockEnabled: Boolean(cfgRaw.keypadLockEnabled ?? false),
+    ...(typeof cfgRaw.keypadPinHash === 'string' && cfgRaw.keypadPinHash.length === 64
+      ? { keypadPinHash: cfgRaw.keypadPinHash }
+      : {}),
+    ...(typeof cfgRaw.keypadPinLength === 'number'
+      ? { keypadPinLength: Math.max(4, Math.min(8, Math.round(cfgRaw.keypadPinLength))) }
+      : {}),
+    keypadAutoLockSec: Number.isFinite(Number(cfgRaw.keypadAutoLockSec))
+      ? Math.max(15, Math.min(600, Math.round(Number(cfgRaw.keypadAutoLockSec))))
+      : 45,
+    ...(typeof cfgRaw.keypadUpdatedAtMs === 'number'
+      ? { keypadUpdatedAtMs: cfgRaw.keypadUpdatedAtMs }
+      : {}),
   };
 
   const command: HardwareCommand | null = cmdRaw
@@ -419,6 +433,56 @@ function formatFirebaseAuthError(error: unknown): Error {
   }
 }
 
+const authoritativeLockOverrides = new Map<string, { locked: boolean; atMs: number }>();
+
+function resolveAuthoritativeLockState(
+  schoolId: string,
+  serverLocked: boolean,
+  serverLockedAtMs?: number | null
+): boolean {
+  const entry = authoritativeLockOverrides.get(schoolId);
+  if (!entry) return serverLocked;
+  if (Date.now() - entry.atMs > 25_000) {
+    authoritativeLockOverrides.delete(schoolId);
+    return serverLocked;
+  }
+  if (typeof serverLockedAtMs === 'number' && serverLockedAtMs > entry.atMs) {
+    authoritativeLockOverrides.delete(schoolId);
+    return serverLocked;
+  }
+  return entry.locked;
+}
+
+export async function isSchoolServiceLocked(schoolId: string): Promise<boolean> {
+  if (!schoolId) return false;
+  const override = authoritativeLockOverrides.get(schoolId);
+  if (override && Date.now() - override.atMs <= 15_000) {
+    return override.locked;
+  }
+  try {
+    const snap = await fastRtdbGet<boolean>(`schools/${schoolId}/serviceLocked`, {
+      timeoutMs: 3000,
+    });
+    if (snap.exists) {
+      return Boolean(snap.val);
+    }
+  } catch {
+    // Ignore transient network errors and fall back to cached state if available
+  }
+  const cachedWs = getCachedWorkspace(schoolId);
+  return Boolean(cachedWs?.school?.serviceLocked);
+}
+
+async function assertSchoolUnlockedForMutation(schoolId: string): Promise<void> {
+  if (!schoolId) return;
+  const locked = await isSchoolServiceLocked(schoolId);
+  if (locked) {
+    throw new Error(
+      'LOCKED: System is currently turned OFF by BellCraft Company. No actions are allowed until turned back ON.'
+    );
+  }
+}
+
 export async function loginWithEmailPassword(email: string, password: string): Promise<AuthUser> {
   const cleanEmail = clampString(email, 200);
   const cleanPassword = password;
@@ -433,6 +497,17 @@ export async function loginWithEmailPassword(email: string, password: string): P
       throw new Error(
         'This account is not assigned to any school by BellCraft Company. Contact your administrator.'
       );
+    }
+    if (assignedUser.role === 'school_user' && assignedUser.schoolId) {
+      const locked = await isSchoolServiceLocked(assignedUser.schoolId);
+      if (locked) {
+        safeStorageRemovePrefix(`auth:${credential.user.uid}`);
+        safeStorageRemovePrefix(`ws:${assignedUser.schoolId}`);
+        await signOut(auth);
+        throw new Error(
+          'LOCKED: This school system is turned OFF (account suspended / unpaid). Contact BellCraft Company to switch it ON.'
+        );
+      }
     }
     return assignedUser;
   } catch (error) {
@@ -646,6 +721,12 @@ export async function listSchools(): Promise<SchoolConfig[]> {
             // Counts are optional metadata
           }
 
+          const rawLockedAtMs = typeof d.serviceLockedAtMs === 'number' ? d.serviceLockedAtMs : null;
+          const resolvedLocked = resolveAuthoritativeLockState(
+            schoolId,
+            Boolean(d.serviceLocked ?? false),
+            rawLockedAtMs
+          );
           return {
             id: schoolId,
             ownerId: String(d.ownerId || uid),
@@ -653,7 +734,13 @@ export async function listSchools(): Promise<SchoolConfig[]> {
             campusLocation: String(d.campusLocation || ''),
             activeProfile: d.activeProfile === 'Exams' ? 'Exams' : 'Studying',
             autoRingEnabled: Boolean(d.autoRingEnabled ?? true),
+            ...(typeof d.modeActionId === 'string' && d.modeActionId
+              ? { modeActionId: d.modeActionId }
+              : {}),
+            modeActionAtMs: typeof d.modeActionAtMs === 'number' ? d.modeActionAtMs : null,
             masterVolume: Number(d.masterVolume ?? 85),
+            serviceLocked: resolvedLocked,
+            serviceLockedAtMs: rawLockedAtMs,
             scheduleCount,
             userCount,
             ...(primaryEmail ? { primaryEmail } : {}),
@@ -704,6 +791,7 @@ export async function createSchool(
       activeProfile: 'Studying',
       autoRingEnabled: true,
       masterVolume: 85,
+      serviceLocked: false,
       hardware: {
         config: initialHardwareConfig,
         status: {
@@ -723,6 +811,8 @@ export async function createSchool(
       activeProfile: 'Studying',
       autoRingEnabled: true,
       masterVolume: 85,
+      serviceLocked: false,
+      serviceLockedAtMs: null,
       scheduleCount: 0,
       userCount: 0,
       hardware: {
@@ -791,6 +881,12 @@ export async function fetchSchoolWorkspace(schoolId: string): Promise<SchoolWork
     }
 
     const sd = schoolSnap.val;
+    const rawLockedAtMs = typeof sd.serviceLockedAtMs === 'number' ? sd.serviceLockedAtMs : null;
+    const resolvedLocked = resolveAuthoritativeLockState(
+      resolvedSchoolId,
+      Boolean(sd.serviceLocked ?? false),
+      rawLockedAtMs
+    );
     const school: SchoolConfig = {
       id: resolvedSchoolId,
       ownerId: String(sd.ownerId || uid),
@@ -798,7 +894,13 @@ export async function fetchSchoolWorkspace(schoolId: string): Promise<SchoolWork
       campusLocation: String(sd.campusLocation || ''),
       activeProfile: sd.activeProfile === 'Exams' ? 'Exams' : 'Studying',
       autoRingEnabled: Boolean(sd.autoRingEnabled ?? true),
+      ...(typeof sd.modeActionId === 'string' && sd.modeActionId
+        ? { modeActionId: sd.modeActionId }
+        : {}),
+      modeActionAtMs: typeof sd.modeActionAtMs === 'number' ? sd.modeActionAtMs : null,
       masterVolume: Number(sd.masterVolume ?? 85),
+      serviceLocked: resolvedLocked,
+      serviceLockedAtMs: rawLockedAtMs,
       hardware: normalizeHardwareState(resolvedSchoolId, sd.hardware),
     };
 
@@ -821,6 +923,8 @@ export async function fetchSchoolWorkspace(schoolId: string): Promise<SchoolWork
             durationSec: Number(d.durationSec ?? 5),
             days: normalizeDays(d.days),
             examDate: typeof d.examDate === 'string' ? d.examDate : '',
+            examStartDate: typeof d.examStartDate === 'string' ? d.examStartDate : (typeof d.examDate === 'string' ? d.examDate : ''),
+            examEndDate: typeof d.examEndDate === 'string' ? d.examEndDate : (typeof d.examDate === 'string' ? d.examDate : ''),
             teacherName: typeof d.teacherName === 'string' ? d.teacherName : '',
             enabled: Boolean(d.enabled ?? true),
           };
@@ -893,6 +997,9 @@ export async function updateSchoolSettings(
   >
 ): Promise<SchoolConfig> {
   const current = await requireAuthenticatedUser();
+  if (!isFirebaseAdmin(current)) {
+    await assertSchoolUnlockedForMutation(schoolId);
+  }
   const path = `schools/${schoolId}`;
   const updatePayload: Record<string, unknown> = {
     updatedAtMs: Date.now(),
@@ -910,14 +1017,38 @@ export async function updateSchoolSettings(
   if (patch.activeProfile !== undefined) {
     updatePayload.activeProfile = patch.activeProfile === 'Exams' ? 'Exams' : 'Studying';
   }
-  if (patch.autoRingEnabled !== undefined) {
-    updatePayload.autoRingEnabled = Boolean(patch.autoRingEnabled);
-  }
   if (patch.masterVolume !== undefined) {
     const vol = Number(patch.masterVolume);
     if (!Number.isNaN(vol)) {
       updatePayload.masterVolume = Math.min(100, Math.max(0, Math.round(vol)));
     }
+  }
+  const modeNow = Date.now();
+  let nextModeActionId: string | undefined;
+  let nextModeActionAtMs: number | undefined;
+  const restUpdatePayload: Record<string, unknown> = {
+    updatedAtMs: modeNow,
+  };
+  if (updatePayload.schoolName !== undefined) restUpdatePayload.schoolName = updatePayload.schoolName;
+  if (updatePayload.campusLocation !== undefined) {
+    restUpdatePayload.campusLocation = updatePayload.campusLocation;
+  }
+  if (updatePayload.activeProfile !== undefined) {
+    restUpdatePayload.activeProfile = updatePayload.activeProfile;
+  }
+  if (updatePayload.masterVolume !== undefined) {
+    restUpdatePayload.masterVolume = updatePayload.masterVolume;
+  }
+  if (patch.autoRingEnabled !== undefined) {
+    const autoVal = Boolean(patch.autoRingEnabled);
+    nextModeActionId = `web-mode-${modeNow}`;
+    nextModeActionAtMs = getServerSyncedNowMs();
+    updatePayload.autoRingEnabled = autoVal;
+    updatePayload.modeActionId = nextModeActionId;
+    updatePayload.modeActionAtMs = serverTimestamp();
+    restUpdatePayload.autoRingEnabled = autoVal;
+    restUpdatePayload.modeActionId = nextModeActionId;
+    restUpdatePayload.modeActionAtMs = { '.sv': 'timestamp' };
   }
 
   try {
@@ -926,21 +1057,327 @@ export async function updateSchoolSettings(
     } catch {
       // Ignore if already online
     }
-    await update(ref(rtdb, path), updatePayload);
-    const updated = await get(ref(rtdb, path));
-    const d = (updated.val() || {}) as Record<string, unknown>;
+
+    const writeChecks: Promise<boolean>[] = [
+      patchRtdbRest(path, restUpdatePayload).catch(() => false),
+      update(ref(rtdb, path), updatePayload)
+        .then(() => true)
+        .catch(() => false),
+    ];
+
+    const writeOk = await new Promise<boolean>((resolve) => {
+      let settled = 0;
+      let resolved = false;
+      writeChecks.forEach((p) => {
+        p.then((ok) => {
+          settled += 1;
+          if (!resolved && (ok || settled === writeChecks.length)) {
+            resolved = true;
+            resolve(ok);
+          }
+        }).catch(() => {
+          settled += 1;
+          if (!resolved && settled === writeChecks.length) {
+            resolved = true;
+            resolve(false);
+          }
+        });
+      });
+      window.setTimeout(() => {
+        if (!resolved) {
+          resolved = true;
+          resolve(false);
+        }
+      }, 4500);
+    });
+
+    if (!writeOk) {
+      throw new Error('Could not save settings to Firebase RTDB. Check internet connection.');
+    }
+
+    let d: Record<string, unknown> = {};
+    const restSnap = await fastRtdbGet<Record<string, unknown>>(path, { timeoutMs: 2500 }).catch(
+      () => ({ exists: false, val: null })
+    );
+    if (restSnap.exists && restSnap.val) {
+      d = restSnap.val;
+    } else {
+      const updated = await get(ref(rtdb, path)).catch(() => null);
+      d = ((updated?.val() || {}) as Record<string, unknown>) ?? {};
+    }
+
+    const cachedMeta = schoolMetaCache.get(schoolId);
+    const updatedSchoolName = String(d.schoolName || cachedMeta?.schoolName || '');
+    const resolvedAuto =
+      patch.autoRingEnabled !== undefined
+        ? Boolean(patch.autoRingEnabled)
+        : Boolean(d.autoRingEnabled ?? true);
+    const resolvedModeAtMs =
+      typeof d.modeActionAtMs === 'number' ? d.modeActionAtMs : nextModeActionAtMs;
+
+    if (nextModeActionId && updatedSchoolName) {
+      const schoolKey = toSchoolBridgeKey(updatedSchoolName);
+      const liveModePatch = {
+        schoolId,
+        schoolName: updatedSchoolName,
+        schoolKey,
+        autoRingEnabled: resolvedAuto,
+        modeActionId: nextModeActionId,
+        modeActionAtMs: resolvedModeAtMs ?? modeNow,
+        updatedAtMs: typeof d.updatedAtMs === 'number' ? d.updatedAtMs : modeNow,
+      };
+      await Promise.race([
+        Promise.all([
+          patchRtdbRest(`esp32Bridge/schools/${schoolKey}/live`, liveModePatch).catch(() => false),
+          update(ref(rtdb, `esp32Bridge/schools/${schoolKey}/live`), liveModePatch).catch(() => {}),
+        ]),
+        new Promise<void>((resolve) => window.setTimeout(resolve, 2500)),
+      ]);
+      fetch(`/api/hardware/${encodeURIComponent(schoolId)}/sync`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          schoolName: updatedSchoolName,
+          activeProfile: d.activeProfile === 'Exams' ? 'Exams' : 'Studying',
+          autoRingEnabled: resolvedAuto,
+          serviceLocked: Boolean(d.serviceLocked ?? false),
+        }),
+      }).catch(() => {});
+    }
     return {
       id: schoolId,
       ownerId: String(d.ownerId || current.uid),
-      schoolName: String(d.schoolName || ''),
-      campusLocation: String(d.campusLocation || ''),
+      schoolName: updatedSchoolName,
+      campusLocation: String(d.campusLocation || cachedMeta?.campusLocation || ''),
       activeProfile: d.activeProfile === 'Exams' ? 'Exams' : 'Studying',
-      autoRingEnabled: Boolean(d.autoRingEnabled ?? true),
+      autoRingEnabled: resolvedAuto,
+      ...(typeof d.modeActionId === 'string' && d.modeActionId
+        ? { modeActionId: d.modeActionId }
+        : nextModeActionId
+        ? { modeActionId: nextModeActionId }
+        : {}),
+      modeActionAtMs:
+        typeof d.modeActionAtMs === 'number'
+          ? d.modeActionAtMs
+          : nextModeActionAtMs ?? null,
       masterVolume: Number(d.masterVolume ?? 85),
+      serviceLocked: Boolean(d.serviceLocked ?? false),
+      serviceLockedAtMs: typeof d.serviceLockedAtMs === 'number' ? d.serviceLockedAtMs : null,
       hardware: normalizeHardwareState(schoolId, d.hardware),
     };
   } catch (error) {
     handleDatabaseError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function syncAutoRingFromHardwareButton(
+  school: SchoolConfig,
+  autoRingEnabled: boolean,
+  hwModeActionId: string,
+  hwModeChangedAtMs: number | null | undefined
+): Promise<void> {
+  const current = await requireAuthenticatedUser();
+  if (!isFirebaseAdmin(current)) {
+    const locked = await isSchoolServiceLocked(school.id);
+    if (locked) return;
+  }
+  const now = Date.now();
+  const modeAtMs =
+    typeof hwModeChangedAtMs === 'number' && hwModeChangedAtMs > 0 ? hwModeChangedAtMs : now;
+  const schoolKey = toSchoolBridgeKey(school.schoolName);
+
+  const schoolPatch: Record<string, unknown> = {
+    autoRingEnabled: Boolean(autoRingEnabled),
+    modeActionId: hwModeActionId,
+    modeActionAtMs: modeAtMs,
+    updatedAtMs: now,
+  };
+  const livePatch: Record<string, unknown> = {
+    autoRingEnabled: Boolean(autoRingEnabled),
+    modeActionId: hwModeActionId,
+    modeActionAtMs: modeAtMs,
+    updatedAtMs: now,
+  };
+
+  await Promise.all([
+    patchRtdbRest(`schools/${school.id}`, schoolPatch).catch(() => false),
+    update(ref(rtdb, `schools/${school.id}`), schoolPatch).catch(() => false),
+    patchRtdbRest(`esp32Bridge/schools/${schoolKey}/live`, livePatch).catch(() => false),
+    update(ref(rtdb, `esp32Bridge/schools/${schoolKey}/live`), livePatch).catch(() => false),
+    fetch(`/api/hardware/${encodeURIComponent(school.id)}/sync`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        schoolName: school.schoolName,
+        activeProfile: school.activeProfile,
+        autoRingEnabled: Boolean(autoRingEnabled),
+        serviceLocked: Boolean(school.serviceLocked ?? false),
+      }),
+    }).catch(() => {}),
+  ]);
+}
+
+export async function setSchoolServiceLock(
+  school: SchoolConfig,
+  locked: boolean
+): Promise<boolean> {
+  const current = await requireAuthenticatedUser();
+  if (!isFirebaseAdmin(current)) {
+    throw new Error('Only BellCraft Company Admin can turn a school ON or OFF.');
+  }
+
+  try {
+    goOnline(rtdb);
+  } catch {
+    // Ignore if already online
+  }
+
+  const now = Date.now();
+  const nextLocked = Boolean(locked);
+  const schoolKey = toSchoolBridgeKey(school.schoolName);
+  const restoredEnabled = Boolean(school.hardware?.config?.enabled ?? true);
+  authoritativeLockOverrides.set(school.id, { locked: nextLocked, atMs: now });
+
+  const stopCommand: HardwareCommand = {
+    commandId: `stop-lock-${now}`,
+    ringNow: false,
+    title: 'SYSTEM LOCKED',
+    tone: 'brass-bell',
+    durationSec: 0,
+    triggerType: 'Manual',
+    triggeredAtMs: now,
+    expiresAtMs: now,
+  };
+
+  const schoolPatch: Record<string, unknown> = {
+    serviceLocked: nextLocked,
+    serviceLockedAtMs: now,
+    ...(nextLocked ? { 'hardware/command': stopCommand } : {}),
+    updatedAtMs: now,
+  };
+
+  const livePatch: Record<string, unknown> = {
+    schoolId: school.id,
+    schoolName: school.schoolName,
+    schoolKey,
+    serviceLocked: nextLocked,
+    serviceLockedAtMs: now,
+    enabled: nextLocked ? false : restoredEnabled,
+    ...(nextLocked ? { command: stopCommand } : {}),
+    updatedAtMs: now,
+  };
+
+  const schedulesPatch: Record<string, unknown> = {
+    serviceLocked: nextLocked,
+    updatedAtMs: now,
+  };
+
+  try {
+    const [schoolRestOk, liveRestOk, schedRestOk] = await Promise.all([
+      patchRtdbRest(`schools/${school.id}`, schoolPatch),
+      patchRtdbRest(`esp32Bridge/schools/${schoolKey}/live`, livePatch),
+      patchRtdbRest(`esp32Bridge/schools/${schoolKey}/schedules`, schedulesPatch),
+      update(ref(rtdb, `schools/${school.id}`), schoolPatch).catch(() => false),
+      update(ref(rtdb, `esp32Bridge/schools/${schoolKey}/live`), livePatch).catch(() => false),
+      update(ref(rtdb, `esp32Bridge/schools/${schoolKey}/schedules`), schedulesPatch).catch(() => false),
+      fetch(`/api/hardware/${encodeURIComponent(school.id)}/sync`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          schoolName: school.schoolName,
+          activeProfile: school.activeProfile,
+          autoRingEnabled: school.autoRingEnabled,
+          serviceLocked: nextLocked,
+        }),
+      }).catch(() => {}),
+    ]);
+
+    if (!schoolRestOk && !liveRestOk) {
+      throw new Error(
+        `Unable to save ${nextLocked ? 'OFF (LOCKED)' : 'ON'} state to Firebase Realtime Database.`
+      );
+    }
+    if (!schedRestOk) {
+      void update(ref(rtdb, `esp32Bridge/schools/${schoolKey}/schedules`), schedulesPatch).catch(() => {});
+    }
+
+    const cachedWs = getCachedWorkspace(school.id);
+    if (cachedWs?.school) {
+      safeStorageSet(`ws:${school.id}`, {
+        ...cachedWs,
+        school: {
+          ...cachedWs.school,
+          serviceLocked: nextLocked,
+          serviceLockedAtMs: now,
+        },
+      });
+    }
+    const cachedSchools = getCachedSchoolsList(current.uid);
+    if (cachedSchools) {
+      safeStorageSet(
+        `schools:${current.uid}`,
+        cachedSchools.map((s) =>
+          s.id === school.id ? { ...s, serviceLocked: nextLocked, serviceLockedAtMs: now } : s
+        )
+      );
+    }
+    return nextLocked;
+  } catch (error) {
+    authoritativeLockOverrides.delete(school.id);
+    return handleDatabaseError(error, OperationType.UPDATE, `schools/${school.id}`);
+  }
+}
+
+export function subscribeSchoolServiceLock(
+  schoolId: string | null | undefined,
+  onChange: (locked: boolean) => void
+): () => void {
+  if (!schoolId) return () => {};
+  try {
+    const lockRef = ref(rtdb, `schools/${schoolId}/serviceLocked`);
+    return onValue(
+      lockRef,
+      (snap) => {
+        const override = authoritativeLockOverrides.get(schoolId);
+        if (override && Date.now() - override.atMs <= 4_000) {
+          onChange(override.locked);
+          return;
+        }
+        onChange(Boolean(snap.val()));
+      },
+      () => {}
+    );
+  } catch {
+    return () => {};
+  }
+}
+
+export function subscribeAllSchoolsServiceLocks(
+  onChange: (locksBySchoolId: Record<string, { locked: boolean; atMs: number | null }>) => void
+): () => void {
+  const current = auth.currentUser;
+  if (!current || !isFirebaseAdmin(current)) return () => {};
+  try {
+    const schoolsRef = ref(rtdb, 'schools');
+    return onValue(
+      schoolsRef,
+      (snap) => {
+        const raw = (snap.val() || {}) as Record<string, Record<string, unknown>>;
+        const out: Record<string, { locked: boolean; atMs: number | null }> = {};
+        Object.entries(raw).forEach(([id, val]) => {
+          if (!val) return;
+          const atMs = typeof val.serviceLockedAtMs === 'number' ? val.serviceLockedAtMs : null;
+          out[id] = {
+            locked: resolveAuthoritativeLockState(id, Boolean(val.serviceLocked ?? false), atMs),
+            atMs,
+          };
+        });
+        onChange(out);
+      },
+      () => {}
+    );
+  } catch {
+    return () => {};
   }
 }
 
@@ -1263,11 +1700,32 @@ export async function deleteSchoolUser(schoolId: string, userId: string): Promis
   }
 }
 
+function validateExamInterval(
+  profile: ScheduleProfile,
+  startDate: string,
+  startTime: string,
+  endDate: string,
+  endTime: string
+): void {
+  if (profile !== 'Exams') return;
+  const startAtMs = parseLocalDateTimeMs(startDate, startTime);
+  const endAtMs = parseLocalDateTimeMs(endDate, endTime);
+  if (startAtMs === null) throw new Error('Exam start date and time are invalid.');
+  if (endAtMs === null) throw new Error('Exam end date and time are invalid.');
+  if (endAtMs <= startAtMs) {
+    throw new Error('Exam end date and time must be after its start date and time.');
+  }
+  if (startAtMs <= Date.now()) {
+    throw new Error('Exam start date and time must be in the future.');
+  }
+}
+
 export async function createBellSchedule(
   schoolId: string,
   input: Omit<BellSchedule, 'id' | 'ownerId'>
 ): Promise<BellSchedule> {
   const current = await requireAuthenticatedUser();
+  await assertSchoolUnlockedForMutation(schoolId);
   const uid = current.uid;
   const title = clampString(input.title, MAX_TITLE_LEN);
   const time = clampString(input.time, 5);
@@ -1278,6 +1736,8 @@ export async function createBellSchedule(
   const durationSec = Math.min(60, Math.max(1, Math.round(Number(input.durationSec ?? 5))));
   const days = normalizeDays(input.days);
   const examDate = profile === 'Exams' ? clampString(input.examDate || '', 10) : '';
+  const examStartDate = profile === 'Exams' ? clampString(input.examStartDate || input.examDate || '', 10) : '';
+  const examEndDate = profile === 'Exams' ? clampString(input.examEndDate || input.examDate || examStartDate, 10) : '';
   const teacherName = profile === 'Exams' ? clampString(input.teacherName || '', 100) : '';
 
   if (title.length < 2) throw new Error('Activity or exam name must be at least 2 characters.');
@@ -1287,6 +1747,7 @@ export async function createBellSchedule(
   if (examDate && !DATE_PATTERN.test(examDate)) {
     throw new Error('Exam date must follow YYYY-MM-DD format.');
   }
+  validateExamInterval(profile, examStartDate, time, examEndDate, endTime);
 
   const newRef = push(ref(rtdb, `schedules/${schoolId}`));
   const newId = newRef.key || createDocId('sch');
@@ -1307,6 +1768,8 @@ export async function createBellSchedule(
       durationSec,
       days,
       examDate,
+      examStartDate,
+      examEndDate,
       teacherName,
       enabled: Boolean(input.enabled ?? true),
       createdAtMs: now,
@@ -1324,6 +1787,8 @@ export async function createBellSchedule(
       durationSec,
       days,
       examDate,
+      examStartDate,
+      examEndDate,
       teacherName,
       enabled: Boolean(input.enabled ?? true),
     };
@@ -1338,6 +1803,7 @@ export async function updateBellSchedule(
   input: Omit<BellSchedule, 'id' | 'ownerId'>
 ): Promise<BellSchedule> {
   const current = await requireAuthenticatedUser();
+  await assertSchoolUnlockedForMutation(schoolId);
   const uid = current.uid;
   const title = clampString(input.title, MAX_TITLE_LEN);
   const time = clampString(input.time, 5);
@@ -1348,6 +1814,8 @@ export async function updateBellSchedule(
   const durationSec = Math.min(60, Math.max(1, Math.round(Number(input.durationSec ?? 5))));
   const days = normalizeDays(input.days);
   const examDate = profile === 'Exams' ? clampString(input.examDate || '', 10) : '';
+  const examStartDate = profile === 'Exams' ? clampString(input.examStartDate || input.examDate || '', 10) : '';
+  const examEndDate = profile === 'Exams' ? clampString(input.examEndDate || input.examDate || examStartDate, 10) : '';
   const teacherName = profile === 'Exams' ? clampString(input.teacherName || '', 100) : '';
 
   if (title.length < 2) throw new Error('Title must be at least 2 characters.');
@@ -1357,6 +1825,7 @@ export async function updateBellSchedule(
   if (examDate && !DATE_PATTERN.test(examDate)) {
     throw new Error('Exam date must follow YYYY-MM-DD format.');
   }
+  validateExamInterval(profile, examStartDate, time, examEndDate, endTime);
 
   const path = `schedules/${schoolId}/${scheduleId}`;
   try {
@@ -1370,6 +1839,8 @@ export async function updateBellSchedule(
       durationSec,
       days,
       examDate,
+      examStartDate,
+      examEndDate,
       teacherName,
       enabled: Boolean(input.enabled ?? true),
       updatedAtMs: Date.now(),
@@ -1386,6 +1857,8 @@ export async function updateBellSchedule(
       durationSec,
       days,
       examDate,
+      examStartDate,
+      examEndDate,
       teacherName,
       enabled: Boolean(input.enabled ?? true),
     };
@@ -1400,6 +1873,7 @@ export async function toggleBellScheduleEnabled(
   enabled: boolean
 ): Promise<void> {
   await requireAuthenticatedUser();
+  await assertSchoolUnlockedForMutation(schoolId);
   const path = `schedules/${schoolId}/${scheduleId}`;
   try {
     await update(ref(rtdb, path), {
@@ -1413,6 +1887,7 @@ export async function toggleBellScheduleEnabled(
 
 export async function deleteBellSchedule(schoolId: string, scheduleId: string): Promise<void> {
   await requireAuthenticatedUser();
+  await assertSchoolUnlockedForMutation(schoolId);
   const path = `schedules/${schoolId}/${scheduleId}`;
   try {
     await remove(ref(rtdb, path));
@@ -1426,6 +1901,7 @@ export async function createRingLog(
   entry: { title: string; zone: string; tone: BellTone; triggerType: 'Automatic' | 'Manual' }
 ): Promise<RingLog> {
   const current = await requireAuthenticatedUser();
+  await assertSchoolUnlockedForMutation(schoolId);
   const uid = current.uid;
   const title = clampString(entry.title, MAX_TITLE_LEN) || 'Manual School Bell';
   const zone = clampString(entry.zone, 80) || 'All Campus';
@@ -2083,6 +2559,126 @@ export interface HardwareSyncResult {
   dbSynced: boolean;
 }
 
+export function findCurrentActiveSchedule(
+  schedules: BellSchedule[],
+  activeProfile: ScheduleProfile,
+  nowDate = new Date()
+): BellSchedule | null {
+  const weekdays: Weekday[] = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const todayWeekday = weekdays[nowDate.getDay()];
+  const todayISO = `${nowDate.getFullYear()}-${String(nowDate.getMonth() + 1).padStart(
+    2,
+    '0'
+  )}-${String(nowDate.getDate()).padStart(2, '0')}`;
+  const hhmm = `${String(nowDate.getHours()).padStart(2, '0')}:${String(
+    nowDate.getMinutes()
+  ).padStart(2, '0')}`;
+
+  const matching = schedules
+    .filter((s) => {
+      if (!s.enabled || s.profile !== activeProfile) return false;
+      if (s.profile === 'Exams') {
+        const startAtMs = parseLocalDateTimeMs(s.examStartDate || s.examDate || '', s.time);
+        const endAtMs = parseLocalDateTimeMs(
+          s.examEndDate || s.examDate || '',
+          s.endTime || s.time
+        );
+        return (
+          startAtMs !== null &&
+          endAtMs !== null &&
+          nowDate.getTime() >= startAtMs &&
+          nowDate.getTime() <= endAtMs
+        );
+      }
+      const dayMatches = s.examDate ? s.examDate === todayISO : s.days.includes(todayWeekday);
+      if (!dayMatches) return false;
+      if (s.endTime && s.endTime > s.time) {
+        return hhmm >= s.time && hhmm < s.endTime;
+      }
+      if (s.endTime && s.endTime < s.time) {
+        return hhmm >= s.time || hhmm < s.endTime;
+      }
+      return hhmm === s.time;
+    })
+    .sort((a, b) => a.time.localeCompare(b.time) || (a.endTime || '').localeCompare(b.endTime || ''));
+
+  return matching.length > 0 ? matching[matching.length - 1] : null;
+}
+
+export function findNextPendingSchedule(
+  schedules: BellSchedule[],
+  activeProfile: ScheduleProfile,
+  nowDate = new Date()
+): BellSchedule | null {
+  return findNextUpcomingForBridge(schedules, activeProfile, nowDate)?.item ?? null;
+}
+
+export function findNextUpcomingForBridge(
+  schedules: BellSchedule[],
+  activeProfile: ScheduleProfile,
+  nowDate = new Date()
+): { item: BellSchedule; dateISO: string } | null {
+  const weekdays: Weekday[] = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const candidates: Array<{ item: BellSchedule; dateISO: string; startAtMs: number }> = [];
+
+  schedules.forEach((item) => {
+    if (!item.enabled || item.profile !== activeProfile) return;
+    if (item.profile === 'Exams') {
+      const startDate = item.examStartDate || item.examDate || '';
+      const startAtMs = parseLocalDateTimeMs(startDate, item.time);
+      if (startAtMs !== null && startAtMs > nowDate.getTime()) {
+        candidates.push({ item, dateISO: startDate, startAtMs });
+      }
+      return;
+    }
+
+    for (let offset = 0; offset <= 7; offset += 1) {
+      const target = new Date(nowDate);
+      target.setDate(target.getDate() + offset);
+      const targetWeekday = weekdays[target.getDay()];
+      if (!item.days.includes(targetWeekday)) continue;
+      const targetISO = `${target.getFullYear()}-${String(target.getMonth() + 1).padStart(
+        2,
+        '0'
+      )}-${String(target.getDate()).padStart(2, '0')}`;
+      const startAtMs = parseLocalDateTimeMs(targetISO, item.time);
+      if (startAtMs !== null && startAtMs > nowDate.getTime()) {
+        candidates.push({ item, dateISO: targetISO, startAtMs });
+        break;
+      }
+    }
+  });
+
+  candidates.sort((a, b) => a.startAtMs - b.startAtMs);
+  const next = candidates[0];
+  return next ? { item: next.item, dateISO: next.dateISO } : null;
+}
+
+export async function syncLiveCurrentActivityToBridge(
+  school: SchoolConfig,
+  currentActivity: BellSchedule | null,
+  nextActivity: BellSchedule | null = null,
+  nextActivityDate = ''
+): Promise<void> {
+  if (!auth.currentUser || !school.schoolName?.trim()) return;
+  const schoolKey = toSchoolBridgeKey(school.schoolName);
+  if (!schoolKey) return;
+  const now = Date.now();
+  const payload = {
+    currentActivityTitle: currentActivity ? clampString(currentActivity.title, 36) : '',
+    currentActivityTime: currentActivity ? currentActivity.time : '',
+    currentActivityEndTime: currentActivity
+      ? currentActivity.endTime || currentActivity.time
+      : '',
+    nextActivityTitle: nextActivity ? clampString(nextActivity.title, 36) : '',
+    nextActivityTime: nextActivity ? nextActivity.time : '',
+    nextActivityDate: nextActivity ? nextActivityDate : '',
+    updatedAtMs: now,
+  };
+  void patchRtdbRest(`esp32Bridge/schools/${schoolKey}/live`, payload).catch(() => false);
+  void update(ref(rtdb, `esp32Bridge/schools/${schoolKey}/live`), payload).catch(() => {});
+}
+
 export async function syncHardwareScheduleSnapshot(
   school: SchoolConfig,
   schedules: BellSchedule[]
@@ -2121,8 +2717,33 @@ export async function syncHardwareScheduleSnapshot(
     durationSec: s.durationSec,
     days: s.days,
     examDate: s.examDate || '',
+    examStartDate: s.examStartDate || s.examDate || '',
+    examEndDate: s.examEndDate || s.examDate || '',
     enabled: s.enabled,
   }));
+  const liveCurrent = findCurrentActiveSchedule(schedules, school.activeProfile);
+  const liveNextInfo = findNextUpcomingForBridge(schedules, school.activeProfile);
+
+  let resolvedLocked = resolveAuthoritativeLockState(
+    school.id,
+    Boolean(school.serviceLocked ?? false),
+    school.serviceLockedAtMs
+  );
+  if (auth.currentUser) {
+    const override = authoritativeLockOverrides.get(school.id);
+    if (!override || Date.now() - override.atMs > 10_000) {
+      try {
+        const liveLockSnap = await fastRtdbGet<boolean>(`schools/${school.id}/serviceLocked`, {
+          timeoutMs: 1200,
+        });
+        if (liveLockSnap.exists && typeof liveLockSnap.val === 'boolean') {
+          resolvedLocked = Boolean(liveLockSnap.val);
+        }
+      } catch {
+        // Keep resolvedLocked fallback
+      }
+    }
+  }
 
   // 1. Sync to Express Server Hardware Bridge
   fetch(`/api/hardware/${encodeURIComponent(school.id)}/sync`, {
@@ -2132,6 +2753,7 @@ export async function syncHardwareScheduleSnapshot(
       schoolName: school.schoolName,
       activeProfile: school.activeProfile,
       autoRingEnabled: school.autoRingEnabled,
+      serviceLocked: resolvedLocked,
       config: { ...config, timezoneOffsetMinutes: resolvedTzOffset },
       schedules: sanitizedSchedules,
     }),
@@ -2146,9 +2768,10 @@ export async function syncHardwareScheduleSnapshot(
         'config/timezoneOffsetMinutes': resolvedTzOffset,
       }).catch(() => {});
 
-      await set(ref(rtdb, `esp32Bridge/schools/${schoolKey}/schedules`), {
+      const schedulesPayload = {
         activeProfile: school.activeProfile,
         autoRingEnabled: school.autoRingEnabled,
+        serviceLocked: resolvedLocked,
         timezoneOffsetMinutes: resolvedTzOffset,
         updatedAtMs: now,
         schedules: sanitizedSchedules.map((s) => ({
@@ -2160,24 +2783,81 @@ export async function syncHardwareScheduleSnapshot(
           durationSec: s.durationSec,
           days: s.days,
           examDate: s.examDate,
+          examStartDate: s.examStartDate,
+          examEndDate: s.examEndDate,
           enabled: s.enabled,
         })),
-      });
+      };
 
-      await update(ref(rtdb, `esp32Bridge/schools/${schoolKey}/live`), {
+      const livePayload = {
         schoolId: school.id,
         schoolName: school.schoolName,
         schoolKey,
         activeProfile: school.activeProfile,
         autoRingEnabled: school.autoRingEnabled,
-        enabled: config.enabled,
+        ...(school.modeActionId ? { modeActionId: school.modeActionId } : {}),
+        ...(typeof school.modeActionAtMs === 'number'
+          ? { modeActionAtMs: school.modeActionAtMs }
+          : {}),
+        serviceLocked: resolvedLocked,
+        enabled: resolvedLocked ? false : config.enabled,
         relayPin: config.relayPin,
         timezoneOffsetMinutes: resolvedTzOffset,
+        keypadLockEnabled: Boolean(config.keypadLockEnabled ?? false),
+        ...(config.keypadPinHash ? { keypadPinHash: config.keypadPinHash } : {}),
+        keypadAutoLockSec: config.keypadAutoLockSec ?? 45,
+        currentActivityTitle: liveCurrent ? clampString(liveCurrent.title, 36) : '',
+        currentActivityTime: liveCurrent ? liveCurrent.time : '',
+        currentActivityEndTime: liveCurrent ? liveCurrent.endTime || liveCurrent.time : '',
+        nextActivityTitle: liveNextInfo ? clampString(liveNextInfo.item.title, 36) : '',
+        nextActivityTime: liveNextInfo ? liveNextInfo.item.time : '',
+        nextActivityDate: liveNextInfo ? liveNextInfo.dateISO : '',
         schedulesUpdatedAtMs: now,
         updatedAtMs: now,
+      };
+
+      const schedWrites: Promise<boolean>[] = [
+        set(ref(rtdb, `esp32Bridge/schools/${schoolKey}/schedules`), schedulesPayload)
+          .then(() => true)
+          .catch(() => false),
+        patchRtdbRest(`esp32Bridge/schools/${schoolKey}/schedules`, schedulesPayload).catch(
+          () => false
+        ),
+      ];
+      const schedOk = await new Promise<boolean>((resolve) => {
+        let settled = 0;
+        let resolved = false;
+        schedWrites.forEach((p) => {
+          p.then((ok) => {
+            settled += 1;
+            if (!resolved && (ok || settled === schedWrites.length)) {
+              resolved = true;
+              resolve(ok);
+            }
+          }).catch(() => {
+            settled += 1;
+            if (!resolved && settled === schedWrites.length) {
+              resolved = true;
+              resolve(false);
+            }
+          });
+        });
+        window.setTimeout(() => {
+          if (!resolved) {
+            resolved = true;
+            resolve(false);
+          }
+        }, 4500);
       });
 
-      dbSynced = true;
+      const [restLiveOk, sdkLiveOk] = await Promise.all([
+        patchRtdbRest(`esp32Bridge/schools/${schoolKey}/live`, livePayload).catch(() => false),
+        update(ref(rtdb, `esp32Bridge/schools/${schoolKey}/live`), livePayload)
+          .then(() => true)
+          .catch(() => false),
+      ]);
+
+      dbSynced = schedOk && (restLiveOk || sdkLiveOk);
     } catch {
       dbSynced = false;
     }
@@ -2215,11 +2895,14 @@ export async function dispatchHardwareRingCommand(
     tone: BellTone;
     durationSec: number;
     triggerType: 'Automatic' | 'Manual' | 'Test';
+    profile?: ScheduleProfile;
+    singlePulse?: boolean;
     deviceKey?: string;
     schoolName?: string;
     commandId?: string;
   }
 ): Promise<HardwareCommand> {
+  await assertSchoolUnlockedForMutation(schoolId);
   const now = Date.now();
   const durationSec = Math.max(1, Math.min(60, Math.round(Number(input.durationSec || 5))));
   const safeCustomId = input.commandId
@@ -2232,6 +2915,8 @@ export async function dispatchHardwareRingCommand(
     tone: normalizeTone(input.tone, 'Studying'),
     durationSec,
     triggerType: input.triggerType,
+    ...(input.profile ? { profile: input.profile } : {}),
+    ...(input.singlePulse ? { singlePulse: true } : {}),
     triggeredAtMs: now,
     expiresAtMs: now + durationSec * 1000,
   };
@@ -2496,6 +3181,10 @@ interface RtdbEsp32BridgeDeviceEntry {
   nvsSaved?: boolean | null;
   espClockStamp?: string | null;
   espTimezoneOffsetMin?: number | null;
+  hardwareManualMode?: boolean | null;
+  keypadLocked?: boolean | null;
+  hwModeActionId?: string | null;
+  hwModeChangedAtMs?: number | null;
 }
 
 export async function listEsp32Devices(schoolId?: string): Promise<Esp32Device[]> {
@@ -2623,6 +3312,14 @@ export async function listEsp32Devices(schoolId?: string): Promise<Esp32Device[]
             typeof raw.espTimezoneOffsetMin === 'number'
               ? raw.espTimezoneOffsetMin
               : existing?.espTimezoneOffsetMin ?? null,
+          hardwareManualMode:
+            typeof raw.hardwareManualMode === 'boolean'
+              ? raw.hardwareManualMode
+              : existing?.hardwareManualMode ?? null,
+          keypadLocked:
+            typeof raw.keypadLocked === 'boolean'
+              ? raw.keypadLocked
+              : existing?.keypadLocked ?? null,
         };
         merged.set(devId, deviceObj);
 
@@ -2669,7 +3366,7 @@ export async function listEsp32Devices(schoolId?: string): Promise<Esp32Device[]
     .sort((a, b) => b.firstSeenMs - a.firstSeenMs);
 }
 
-export const ESP32_ONLINE_WINDOW_MS = 3_200;
+export const ESP32_ONLINE_WINDOW_MS = 8_000;
 
 let rtdbServerOffsetMs = 0;
 
@@ -2762,6 +3459,10 @@ export interface SchoolEsp32LiveStatus {
   chipId?: string;
   lastSeenMs: number | null;
   firmwareVersion?: string;
+  hardwareManualMode?: boolean;
+  keypadLocked?: boolean;
+  hwModeActionId?: string;
+  hwModeChangedAtMs?: number | null;
 }
 
 export async function fetchSchoolEsp32LiveStatus(
@@ -2812,6 +3513,18 @@ export async function fetchSchoolEsp32LiveStatus(
           chipId,
           lastSeenMs,
           firmwareVersion: entry.firmwareVersion,
+          ...(typeof entry.hardwareManualMode === 'boolean'
+            ? { hardwareManualMode: entry.hardwareManualMode }
+            : {}),
+          ...(typeof entry.keypadLocked === 'boolean'
+            ? { keypadLocked: entry.keypadLocked }
+            : {}),
+          ...(typeof entry.hwModeActionId === 'string' && entry.hwModeActionId
+            ? { hwModeActionId: entry.hwModeActionId }
+            : {}),
+          ...(typeof entry.hwModeChangedAtMs === 'number'
+            ? { hwModeChangedAtMs: entry.hwModeChangedAtMs }
+            : {}),
         };
       }
     } catch {
@@ -2951,6 +3664,18 @@ export function subscribeSchoolEsp32LiveStatus(
             chipId,
             lastSeenMs,
             firmwareVersion: entry.firmwareVersion,
+            ...(typeof entry.hardwareManualMode === 'boolean'
+              ? { hardwareManualMode: entry.hardwareManualMode }
+              : {}),
+            ...(typeof entry.keypadLocked === 'boolean'
+              ? { keypadLocked: entry.keypadLocked }
+              : {}),
+            ...(typeof entry.hwModeActionId === 'string' && entry.hwModeActionId
+              ? { hwModeActionId: entry.hwModeActionId }
+              : {}),
+            ...(typeof entry.hwModeChangedAtMs === 'number'
+              ? { hwModeChangedAtMs: entry.hwModeChangedAtMs }
+              : {}),
           });
         },
         () => {}
@@ -3258,7 +3983,6 @@ export async function syncSchoolsRegistryToBridge(schools: SchoolConfig[]): Prom
         schoolKey,
         activeProfile: s.activeProfile,
         autoRingEnabled: s.autoRingEnabled,
-        enabled: s.hardware?.config?.enabled ?? true,
         relayPin: s.hardware?.config?.relayPin ?? 2,
         updatedAtMs: now,
       }).catch(() => {});
@@ -3299,6 +4023,236 @@ export async function deleteEsp32Device(deviceId: string): Promise<void> {
   } else if (res && !res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
     throw new Error(data.error || 'Unable to delete ESP32 device.');
+  }
+}
+
+function pureSha256Hex(asciiInput: string): string {
+  const bytes = new TextEncoder().encode(asciiInput);
+  const K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ]);
+  const H = new Uint32Array([
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+  ]);
+  const bitLen = bytes.length * 8;
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(bytes);
+  padded[bytes.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+
+  const w = new Uint32Array(64);
+  const rotr = (x: number, n: number) => (x >>> n) | (x << (32 - n));
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i += 1) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i += 1) {
+      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let [a, b, c, d, e, f, g, h] = H;
+    for (let i = 0; i < 64; i += 1) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + K[i] + w[i]) >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+    H[0] = (H[0] + a) >>> 0;
+    H[1] = (H[1] + b) >>> 0;
+    H[2] = (H[2] + c) >>> 0;
+    H[3] = (H[3] + d) >>> 0;
+    H[4] = (H[4] + e) >>> 0;
+    H[5] = (H[5] + f) >>> 0;
+    H[6] = (H[6] + g) >>> 0;
+    H[7] = (H[7] + h) >>> 0;
+  }
+  return Array.from(H)
+    .map((v) => v.toString(16).padStart(8, '0'))
+    .join('');
+}
+
+export async function hashHardwarePin(pin: string, schoolKey: string): Promise<string> {
+  const material = `${pin}:${schoolKey}`;
+  try {
+    if (typeof crypto !== 'undefined' && crypto.subtle) {
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(material));
+      return Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+    }
+  } catch {
+    // Fallback to pure TypeScript SHA-256
+  }
+  return pureSha256Hex(material);
+}
+
+export async function updateSchoolKeypadSecurity(
+  school: SchoolConfig,
+  input: {
+    keypadLockEnabled: boolean;
+    newPin?: string;
+    keypadAutoLockSec: number;
+  }
+): Promise<SchoolHardwareConfig> {
+  await requireAuthenticatedUser();
+  await assertSchoolUnlockedForMutation(school.id);
+  const hw = school.hardware?.config?.deviceKey
+    ? school.hardware
+    : await ensureSchoolHardwareInitialized(school);
+  const currentConfig = hw.config;
+  const schoolKey = toSchoolBridgeKey(school.schoolName);
+  const autoLockSec = Math.max(15, Math.min(600, Math.round(Number(input.keypadAutoLockSec || 45))));
+  const cleanPin = (input.newPin || '').trim();
+
+  let nextHash = currentConfig.keypadPinHash || '';
+  let nextPinLength = currentConfig.keypadPinLength;
+
+  if (cleanPin.length > 0) {
+    if (!/^\d{4,8}$/.test(cleanPin)) {
+      throw new Error('Hardware Keypad password must be 4 to 8 digits (0-9 only).');
+    }
+    nextHash = await hashHardwarePin(cleanPin, schoolKey);
+    nextPinLength = cleanPin.length;
+  }
+
+  if (input.keypadLockEnabled && (!nextHash || nextHash.length !== 64)) {
+    throw new Error('Set a 4-8 digit hardware Keypad password before enabling the hardware lock.');
+  }
+
+  const now = Date.now();
+  const nextConfig: SchoolHardwareConfig = {
+    ...currentConfig,
+    keypadLockEnabled: Boolean(input.keypadLockEnabled),
+    ...(nextHash ? { keypadPinHash: nextHash } : {}),
+    ...(nextPinLength ? { keypadPinLength: nextPinLength } : {}),
+    keypadAutoLockSec: autoLockSec,
+    keypadUpdatedAtMs: now,
+    updatedAtMs: now,
+  };
+
+  try {
+    await update(ref(rtdb, `schools/${school.id}/hardware`), {
+      config: nextConfig,
+      lastSyncedAtMs: now,
+    });
+    const bridgeLivePatch: Record<string, unknown> = {
+      schoolId: school.id,
+      schoolName: school.schoolName,
+      schoolKey,
+      keypadLockEnabled: Boolean(nextConfig.keypadLockEnabled),
+      keypadPinHash: nextConfig.keypadPinHash || '',
+      keypadAutoLockSec: autoLockSec,
+      keypadUpdatedAtMs: now,
+      updatedAtMs: now,
+    };
+    await Promise.all([
+      patchRtdbRest(`esp32Bridge/schools/${schoolKey}/live`, bridgeLivePatch),
+      update(ref(rtdb, `esp32Bridge/schools/${schoolKey}/live`), bridgeLivePatch),
+    ]);
+    return nextConfig;
+  } catch (error) {
+    handleDatabaseError(error, OperationType.UPDATE, `schools/${school.id}/hardware`);
+  }
+}
+
+export async function unlockSchoolHardwareButtons(
+  school: SchoolConfig,
+  pin: string
+): Promise<{ actionId: string; unlockUntilMs: number }> {
+  await requireAuthenticatedUser();
+  await assertSchoolUnlockedForMutation(school.id);
+  const cleanPin = pin.trim();
+  if (!/^\d{4,8}$/.test(cleanPin)) {
+    throw new Error('Enter a valid 4 to 8 digit password (0-9 only).');
+  }
+
+  const currentConfig = school.hardware?.config;
+  if (!currentConfig?.keypadPinHash || currentConfig.keypadPinHash.length !== 64) {
+    throw new Error(
+      'No hardware password has been saved yet. Set a password in the first box first.'
+    );
+  }
+
+  const schoolKey = toSchoolBridgeKey(school.schoolName);
+  const enteredHash = await hashHardwarePin(cleanPin, schoolKey);
+  if (enteredHash !== currentConfig.keypadPinHash.toLowerCase()) {
+    throw new Error('Incorrect hardware password. Please check and try again.');
+  }
+
+  const now = Date.now();
+  const autoLockSec = Math.max(
+    15,
+    Math.min(600, Math.round(Number(currentConfig.keypadAutoLockSec || 45)))
+  );
+  const actionId = `unlock-${now}`;
+  const bridgeLivePatch: Record<string, unknown> = {
+    schoolId: school.id,
+    schoolName: school.schoolName,
+    schoolKey,
+    keypadAutoLockSec: autoLockSec,
+    keypadActionId: actionId,
+    keypadAction: 'unlock',
+    keypadActionAtMs: now,
+    updatedAtMs: now,
+  };
+
+  try {
+    await Promise.all([
+      patchRtdbRest(`esp32Bridge/schools/${schoolKey}/live`, bridgeLivePatch),
+      update(ref(rtdb, `esp32Bridge/schools/${schoolKey}/live`), bridgeLivePatch),
+    ]);
+    return { actionId, unlockUntilMs: now + autoLockSec * 1000 };
+  } catch (error) {
+    handleDatabaseError(error, OperationType.UPDATE, `esp32Bridge/schools/${schoolKey}/live`);
+  }
+}
+
+export async function lockSchoolHardwareButtons(school: SchoolConfig): Promise<string> {
+  await requireAuthenticatedUser();
+  await assertSchoolUnlockedForMutation(school.id);
+  const schoolKey = toSchoolBridgeKey(school.schoolName);
+  const now = Date.now();
+  const actionId = `lock-${now}`;
+  const bridgeLivePatch: Record<string, unknown> = {
+    schoolId: school.id,
+    schoolName: school.schoolName,
+    schoolKey,
+    keypadActionId: actionId,
+    keypadAction: 'lock',
+    keypadActionAtMs: now,
+    updatedAtMs: now,
+  };
+
+  try {
+    await Promise.all([
+      patchRtdbRest(`esp32Bridge/schools/${schoolKey}/live`, bridgeLivePatch),
+      update(ref(rtdb, `esp32Bridge/schools/${schoolKey}/live`), bridgeLivePatch),
+    ]);
+    return actionId;
+  } catch (error) {
+    handleDatabaseError(error, OperationType.UPDATE, `esp32Bridge/schools/${schoolKey}/live`);
   }
 }
 
