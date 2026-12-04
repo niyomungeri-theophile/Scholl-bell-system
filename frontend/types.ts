@@ -66,7 +66,7 @@ export interface HardwareCommand {
 export interface HardwareStatus {
   online: boolean;
   lastHeartbeatMs: number | null;
-  relayState: 'IDLE' | 'RINGING';
+  relayState: 'IDLE' | 'RINGING' | 'UNKNOWN';
   ipAddress?: string;
   firmwareVersion?: string;
   lastAckCommandId?: string;

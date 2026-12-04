@@ -11,13 +11,14 @@
       ".write": "auth != null && auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'",
       "$schoolId": {
         ".read": "auth != null && (root.child('users').child(auth.uid).child('schoolId').val() === $schoolId || data.child('ownerId').val() === auth.uid || (auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'))",
-        ".write": "auth != null && (root.child('users').child(auth.uid).child('schoolId').val() === $schoolId || (auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'))"
+        ".write": "auth != null && ((auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com') || ((root.child('users').child(auth.uid).child('schoolId').val() === $schoolId || data.child('ownerId').val() === auth.uid) && newData.exists()))"
       }
     },
     "schedules": {
       "$schoolId": {
         ".read": "auth != null && (root.child('users').child(auth.uid).child('schoolId').val() === $schoolId || root.child('schools').child($schoolId).child('ownerId').val() === auth.uid || (auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'))",
-        ".write": "auth != null && (root.child('users').child(auth.uid).child('schoolId').val() === $schoolId || root.child('schools').child($schoolId).child('ownerId').val() === auth.uid || (auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'))"
+        ".write": "auth != null && (root.child('users').child(auth.uid).child('schoolId').val() === $schoolId || root.child('schools').child($schoolId).child('ownerId').val() === auth.uid || (auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'))",
+        ".validate": "newData.numChildren() <= 60"
       }
     },
     "zones": {
@@ -48,14 +49,41 @@
     },
     "inquiries": {
       ".read": "auth != null && auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'",
+      ".write": "auth != null && auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'",
       "$inquiryId": {
-        ".write": "(!data.exists() && newData.hasChildren(['firstName', 'lastName', 'email', 'subject', 'message', 'createdAtMs'])) || (auth != null && auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com')"
+        ".validate": "newData.hasChildren(['firstName', 'lastName', 'email', 'subject', 'message', 'createdAtMs'])",
+        "firstName": { ".validate": "newData.isString() && newData.val().length <= 60" },
+        "lastName": { ".validate": "newData.isString() && newData.val().length <= 60" },
+        "email": { ".validate": "newData.isString() && newData.val().length <= 160" },
+        "subject": { ".validate": "newData.isString() && newData.val().length <= 120" },
+        "message": { ".validate": "newData.isString() && newData.val().length <= 1000" },
+        "createdAtMs": { ".validate": "newData.isNumber()" },
+        "schoolId": { ".validate": "newData.isString() && newData.val().length <= 80" },
+        "schoolName": { ".validate": "newData.isString() && newData.val().length <= 140" },
+        "senderRole": { ".validate": "newData.isString() && newData.val().length <= 40" }
       }
     },
     "hardwareFeeds": {
       "$deviceKey": {
-        ".read": "$deviceKey.length >= 16",
-        ".write": "$deviceKey.length >= 16"
+        ".read": "auth != null && ((auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com') || root.child('users').child(auth.uid).child('schoolId').val() === data.child('config').child('schoolId').val() || root.child('schools').child(data.child('config').child('schoolId').val()).child('ownerId').val() === auth.uid)",
+        ".write": "auth != null && ((auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com') || root.child('users').child(auth.uid).child('schoolId').val() === data.child('config').child('schoolId').val() || root.child('schools').child(data.child('config').child('schoolId').val()).child('ownerId').val() === auth.uid || root.child('users').child(auth.uid).child('schoolId').val() === newData.child('config').child('schoolId').val() || root.child('schools').child(newData.child('config').child('schoolId').val()).child('ownerId').val() === auth.uid)"
+      }
+    },
+    "serverRateLimits": {
+      ".read": false,
+      ".write": false,
+      "inquiries": {
+        ".indexOn": ["windowStartedAtMs"]
+      }
+    },
+    "backendData": {
+      ".read": false,
+      ".write": false,
+      "hardware": {
+        ".indexOn": ["config/deviceKey"]
+      },
+      "devices": {
+        ".indexOn": ["chipId", "schoolId"]
       }
     },
     "devices": {
@@ -72,16 +100,13 @@
       },
       "schools": {
         "$schoolKey": {
-          ".read": "$schoolKey.length >= 2",
-          ".write": "auth != null"
+          ".read": "auth != null && ((auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com') || root.child('users').child(auth.uid).child('schoolId').val() === root.child('esp32Bridge').child('schools').child($schoolKey).child('live').child('schoolId').val() || root.child('schools').child(root.child('esp32Bridge').child('schools').child($schoolKey).child('live').child('schoolId').val()).child('ownerId').val() === auth.uid)",
+          ".write": "auth != null && ((auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com') || root.child('users').child(auth.uid).child('schoolId').val() === root.child('esp32Bridge').child('schools').child($schoolKey).child('live').child('schoolId').val() || root.child('schools').child(root.child('esp32Bridge').child('schools').child($schoolKey).child('live').child('schoolId').val()).child('ownerId').val() === auth.uid)"
         }
       },
       "devices": {
         ".read": "auth != null && auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'",
-        "$chipId": {
-          ".read": "$chipId.length >= 4",
-          ".write": "$chipId.length >= 4"
-        }
+        ".write": "auth != null && auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'"
       }
     }
   }

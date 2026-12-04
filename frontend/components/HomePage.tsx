@@ -55,6 +55,7 @@ export function HomePage({ activePage, user, language, onNavigate }: HomePagePro
   // Announcements from Realtime Database
   const [announcements, setAnnouncements] = useState<AnnouncementItem[]>([]);
   const [loadingAnnouncements, setLoadingAnnouncements] = useState(false);
+  const [announcementsError, setAnnouncementsError] = useState<string | null>(null);
 
   // Contact form state
   const [firstName, setFirstName] = useState('');
@@ -71,9 +72,20 @@ export function HomePage({ activePage, user, language, onNavigate }: HomePagePro
     if (activePage !== 'announcements') return;
     let active = true;
     setLoadingAnnouncements(true);
+    setAnnouncementsError(null);
     listPublicAnnouncements()
       .then((items) => {
         if (active) setAnnouncements(items);
+      })
+      .catch((error: unknown) => {
+        console.error('Public announcements could not be loaded:', error);
+        if (active) {
+          setAnnouncementsError(
+            language === 'rw'
+              ? 'Amatangazo ntashoboye gukururwa. Ongera ugerageze nyuma.'
+              : 'Announcements could not be loaded. Please try again later.'
+          );
+        }
       })
       .finally(() => {
         if (active) setLoadingAnnouncements(false);
@@ -81,7 +93,7 @@ export function HomePage({ activePage, user, language, onNavigate }: HomePagePro
     return () => {
       active = false;
     };
-  }, [activePage]);
+  }, [activePage, language]);
 
   // Gentle slideshow rotation across landscape campus photos
   useEffect(() => {
@@ -318,6 +330,13 @@ export function HomePage({ activePage, user, language, onNavigate }: HomePagePro
                 className="h-40 bg-white dark:bg-[#0B1224] border border-slate-200 dark:border-slate-800 rounded-2xl animate-pulse"
               />
             ))}
+          </div>
+        ) : announcementsError ? (
+          <div
+            role="alert"
+            className="mx-auto max-w-2xl rounded-xl border border-amber-500/30 bg-amber-500/10 px-5 py-4 text-center text-sm text-amber-800 dark:text-amber-200"
+          >
+            {announcementsError}
           </div>
         ) : announcements.length === 0 ? (
           <div className="bg-white dark:bg-[#0B1224] border border-slate-200 dark:border-slate-800 rounded-2xl p-10 text-center">

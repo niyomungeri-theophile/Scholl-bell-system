@@ -43,6 +43,7 @@ import {
 import { FormEvent, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LanguageCode } from '../data/translations';
 import { auth, REALTIME_DB_URL } from '../../database/firebase';
+import databaseRules from '../../database/database.rules.json';
 import {
   assignEsp32DeviceToSchool,
   changeOwnPassword,
@@ -100,6 +101,7 @@ import {
   updateSchoolSettings,
   updateSchoolUser,
   verifyEsp32OnlineBeforeCommand,
+  waitForHardwareCommandAcknowledgement,
   wakeRealtimeConnection,
 } from '../services/schoolBellService';
 import {
@@ -124,6 +126,7 @@ import {
 import { playSchoolBell, stopAllBells } from '../utils/bellAudio';
 import { fetchNetworkClockOffsetMs, getSyncedNow } from '../utils/networkTime';
 import { formatElapsedDuration, parseLocalDateTimeMs } from '../utils/scheduleDateTime';
+import { isRecurringScheduleActive, matchesRecurringScheduleDay } from '../utils/scheduleTime';
 import { downloadAllSchoolsSchedulePdf, downloadSchoolSchedulePdf } from '../utils/schedulePdf';
 import { BellScheduleModal } from './BellScheduleModal';
 
@@ -192,7 +195,7 @@ const DASHBOARD_COPY: Record<
     sidebarUsers: 'School Users',
     sidebarSettings: 'Settings',
     currentLabel: 'Current Activity',
-    ringingNow: 'Ringing Now',
+    ringingNow: 'Local sound preview',
     inProgress: 'In Progress',
     processed: 'Processed',
     waitingFirst: 'No scheduled activity right now',
@@ -204,7 +207,7 @@ const DASHBOARD_COPY: Record<
     noCurrentActivityAt: 'No scheduled activity running at',
     noNextActivity: 'No Next Activity',
     noNextActivityAt: 'No upcoming activity remaining today after',
-    lastProcessed: 'Last processed',
+    lastProcessed: 'Last bell request',
     nextLabel: 'Next Activity',
     pending: 'Pending',
     noActivityBadge: 'No Activity',
@@ -230,7 +233,7 @@ const DASHBOARD_COPY: Record<
     sidebarUsers: 'Abakoresha b’Ikigo',
     sidebarSettings: 'Settings',
     currentLabel: 'Igikorwa Kiriho Ubu',
-    ringingNow: 'Kirimo Kuvuga Ubu',
+    ringingNow: 'Ijwi ryo kuri ecran',
     inProgress: 'Kirimo Gukora',
     processed: 'Cyarangiye',
     waitingFirst: 'Nta gikorwa kiriho ubu',
@@ -242,7 +245,7 @@ const DASHBOARD_COPY: Record<
     noCurrentActivityAt: 'Nta gikorwa giteganijwe ku isaha ya',
     noNextActivity: 'Nta Gikorwa Gikurikiyeho',
     noNextActivityAt: 'Nta gikorwa giteganijwe nyuma ya saa',
-    lastProcessed: 'Iheruka kuvuga',
+    lastProcessed: 'Iheruka gutangwa',
     nextLabel: 'Igikorwa Gikurikiyeho',
     pending: 'Gitegerejwe',
     noActivityBadge: 'Nta Gikorwa',
@@ -1425,7 +1428,17 @@ export function ConsolePage({
               current.getTime() <= endAtMs + 5_000
             );
           }
-          return item.days.includes(todayWeekday);
+          const previousWeekday = WEEKDAYS[
+            (WEEKDAYS.indexOf(todayWeekday) + WEEKDAYS.length - 1) % WEEKDAYS.length
+          ];
+          return matchesRecurringScheduleDay(
+            item.days,
+            item.time,
+            item.endTime || item.time,
+            todayWeekday,
+            previousWeekday,
+            hhmm
+          );
         });
 
         // Single bell per minute guard: if one activity ends at HH:MM and the next starts at HH:MM (e.g. 12:30),
@@ -1459,9 +1472,13 @@ export function ConsolePage({
                       current.getTime() <= endAtMs + 5_000
                     );
                   }
-                  return Boolean(
-                    bell.endTime && bell.endTime === hhmm && bell.endTime !== bell.time
-                  );
+                  if (!bell.endTime || bell.endTime !== hhmm || bell.endTime === bell.time) {
+                    return false;
+                  }
+                  const overnight = bell.endTime < bell.time;
+                  return overnight
+                    ? bell.days.includes(previousWeekday)
+                    : bell.days.includes(todayWeekday);
                 }
               );
           const chosenBell = startBellItem ?? endBellItem;
@@ -1492,7 +1509,16 @@ export function ConsolePage({
                   commandId: `auto-${minuteTriggerKey}`,
                 })
                   .then(() => refreshDevicesRef.current())
-                  .catch(() => {});
+                  .catch((error: unknown) => {
+                    console.error('Automatic hardware command could not be queued:', error);
+                    if (isCurrentlyViewedSchool && mountedRef.current) {
+                      setErrorBanner(
+                        error instanceof Error
+                          ? error.message
+                          : 'Automatic hardware command could not be queued.'
+                      );
+                    }
+                  });
               }
               createRingLog(targetSchool.id, {
                 title: ringTitle,
@@ -1505,7 +1531,9 @@ export function ConsolePage({
                     setLogs((prev) => [createdLog, ...prev].slice(0, 10));
                   }
                 })
-                .catch(() => {});
+                .catch((error: unknown) =>
+                  console.error('Automatic bell request could not be logged:', error)
+                );
             }
           }
         }
@@ -1549,7 +1577,16 @@ export function ConsolePage({
               commandId: `auto-${targetSchool.id}-${bell.id}-half-${halfwayAtMs}`,
             })
               .then(() => refreshDevicesRef.current())
-              .catch(() => {});
+              .catch((error: unknown) => {
+                console.error('Exam midpoint hardware command could not be queued:', error);
+                if (isCurrentlyViewedSchool && mountedRef.current) {
+                  setErrorBanner(
+                    error instanceof Error
+                      ? error.message
+                      : 'Exam midpoint hardware command could not be queued.'
+                  );
+                }
+              });
           }
           createRingLog(targetSchool.id, {
             title: chkTitle,
@@ -1562,7 +1599,9 @@ export function ConsolePage({
                 setLogs((prev) => [createdLog, ...prev].slice(0, 10));
               }
             })
-            .catch(() => {});
+            .catch((error: unknown) =>
+              console.error('Exam midpoint request could not be logged:', error)
+            );
         });
       };
 
@@ -1582,6 +1621,7 @@ export function ConsolePage({
 
   const activeProfile: ScheduleProfile = schoolConfig?.activeProfile ?? 'Studying';
   const todayWeekday = JS_DAY_TO_WEEKDAY[now.getDay()];
+  const previousWeekday = JS_DAY_TO_WEEKDAY[(now.getDay() + 6) % 7];
   const todayISO = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
   const currentHHMM = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
 
@@ -1598,13 +1638,20 @@ export function ConsolePage({
                 todayISO >= (s.examStartDate || s.examDate!) &&
                 todayISO <= (s.examEndDate || s.examDate!)
               )
-            : s.days.includes(todayWeekday))
+            : matchesRecurringScheduleDay(
+                s.days,
+                s.time,
+                s.endTime || s.time,
+                todayWeekday,
+                previousWeekday,
+                currentHHMM
+              ))
       )
       .sort(
         (a, b) =>
           a.time.localeCompare(b.time) || (a.endTime || '').localeCompare(b.endTime || '')
       );
-  }, [schedules, activeProfile, todayWeekday, todayISO]);
+  }, [schedules, activeProfile, todayWeekday, previousWeekday, todayISO, currentHHMM]);
 
   const currentActivity = useMemo(() => {
     const matching = activeTodaySchedules.filter((s) => {
@@ -1618,13 +1665,14 @@ export function ConsolePage({
           now.getTime() <= endAtMs
         );
       }
-      if (s.endTime && s.endTime > s.time) {
-        return currentHHMM >= s.time && currentHHMM < s.endTime;
-      }
-      if (s.endTime && s.endTime < s.time) {
-        return currentHHMM >= s.time || currentHHMM < s.endTime;
-      }
-      return currentHHMM === s.time;
+      return isRecurringScheduleActive(
+        s.days,
+        s.time,
+        s.endTime || s.time,
+        todayWeekday,
+        previousWeekday,
+        currentHHMM
+      );
     });
     return matching.length > 0 ? matching[matching.length - 1] : null;
   }, [activeTodaySchedules, currentHHMM, now]);
@@ -1907,8 +1955,20 @@ export function ConsolePage({
         deviceKey,
         schoolName: schoolConfig?.schoolName,
       })
-        .then(() => {
+        .then(async (command) => {
           refreshDevices();
+          const acknowledged = await waitForHardwareCommandAcknowledgement(
+            deviceKey || '',
+            command.commandId
+          );
+          if (mountedRef.current) {
+            setCardManualNotice({
+              text: acknowledged
+                ? 'ESP32 acknowledged the command. Physical relay and bell operation are not sensor-confirmed.'
+                : 'Command was queued, but no ESP32 acknowledgement arrived before timeout. Physical bell status is unknown.',
+              tone: acknowledged ? 'info' : 'error',
+            });
+          }
         })
         .catch((err) => {
           if (mountedRef.current) {
@@ -1948,7 +2008,13 @@ export function ConsolePage({
         activeSchoolId,
         schoolConfig?.hardware?.config?.deviceKey,
         schoolConfig?.schoolName
-      ).catch(() => {});
+      ).catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : 'Unable to send hardware stop command.';
+        if (mountedRef.current) {
+          setErrorBanner(message);
+          setCardManualNotice({ text: message, tone: 'error' });
+        }
+      });
     }
   };
 
@@ -2072,7 +2138,7 @@ export function ConsolePage({
     setIsRingingTitle(title);
     playSchoolBell('brass-bell', schoolConfig?.masterVolume ?? 85, () => setIsRingingTitle(null));
     try {
-      await dispatchHardwareRingCommand(device.schoolId, {
+      const command = await dispatchHardwareRingCommand(device.schoolId, {
         title,
         tone: 'brass-bell',
         durationSec: 5,
@@ -2080,7 +2146,15 @@ export function ConsolePage({
         schoolName: device.schoolName || undefined,
       });
       await refreshDevices();
-      setStatusNotice(`Ring signal pushed to ${device.serialNumber} (${device.schoolName}).`);
+      const acknowledged = await waitForHardwareCommandAcknowledgement(
+        linkedSchool?.hardware?.config?.deviceKey || '',
+        command.commandId
+      );
+      setStatusNotice(
+        acknowledged
+          ? `ESP32 acknowledged the test command for ${device.serialNumber}. Physical bell operation is not sensor-confirmed.`
+          : `Test command queued for ${device.serialNumber}, but no ESP32 acknowledgement arrived before timeout.`
+      );
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Unable to push ring command to ESP32.');
     }
@@ -2377,7 +2451,10 @@ export function ConsolePage({
         schoolConfig.id,
         schoolConfig.hardware?.config?.deviceKey,
         schoolConfig.schoolName
-      ).catch(() => {});
+      ).catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : 'Unable to send hardware stop command.';
+        if (mountedRef.current) setErrorBanner(message);
+      });
     }
     try {
       const updated = await updateSchoolSettings(schoolConfig.id, {
@@ -2779,7 +2856,7 @@ export function ConsolePage({
                 status: prev.hardware?.status ?? {
                   online: false,
                   lastHeartbeatMs: null,
-                  relayState: 'IDLE',
+                  relayState: 'UNKNOWN',
                 },
                 lastSyncedAtMs: updatedHwCfg.updatedAtMs,
                 connectedChipId: prev.hardware?.connectedChipId,
@@ -2799,7 +2876,7 @@ export function ConsolePage({
                   status: s.hardware?.status ?? {
                     online: false,
                     lastHeartbeatMs: null,
-                    relayState: 'IDLE',
+                    relayState: 'UNKNOWN',
                   },
                   lastSyncedAtMs: updatedHwCfg.updatedAtMs,
                   connectedChipId: s.hardware?.connectedChipId,
@@ -7003,123 +7080,9 @@ export function ConsolePage({
               </button>
             </div>
 
-            {/* Firebase RTDB Public IoT Bridge Diagnostic Banner (Fixes HTTP 302) */}
+            {/* Firebase RTDB connectivity and secured device-feed setup */}
             {(() => {
-              const rtdbRulesJson = JSON.stringify(
-                {
-                  rules: {
-                    users: {
-                      $uid: {
-                        '.read':
-                          "auth != null && ($uid === auth.uid || (auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'))",
-                        '.write':
-                          "auth != null && auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'",
-                      },
-                    },
-                    schools: {
-                      '.read':
-                        "auth != null && auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'",
-                      '.write':
-                        "auth != null && auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'",
-                      $schoolId: {
-                        '.read':
-                          "auth != null && (root.child('users').child(auth.uid).child('schoolId').val() === $schoolId || data.child('ownerId').val() === auth.uid || (auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'))",
-                        '.write':
-                          "auth != null && (root.child('users').child(auth.uid).child('schoolId').val() === $schoolId || (auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'))",
-                      },
-                    },
-                    schedules: {
-                      $schoolId: {
-                        '.read':
-                          "auth != null && (root.child('users').child(auth.uid).child('schoolId').val() === $schoolId || root.child('schools').child($schoolId).child('ownerId').val() === auth.uid || (auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'))",
-                        '.write':
-                          "auth != null && (root.child('users').child(auth.uid).child('schoolId').val() === $schoolId || root.child('schools').child($schoolId).child('ownerId').val() === auth.uid || (auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'))",
-                      },
-                    },
-                    zones: {
-                      $schoolId: {
-                        '.read':
-                          "auth != null && (root.child('users').child(auth.uid).child('schoolId').val() === $schoolId || root.child('schools').child($schoolId).child('ownerId').val() === auth.uid || (auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'))",
-                        '.write':
-                          "auth != null && (root.child('users').child(auth.uid).child('schoolId').val() === $schoolId || root.child('schools').child($schoolId).child('ownerId').val() === auth.uid || (auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'))",
-                      },
-                    },
-                    logs: {
-                      $schoolId: {
-                        '.read':
-                          "auth != null && (root.child('users').child(auth.uid).child('schoolId').val() === $schoolId || root.child('schools').child($schoolId).child('ownerId').val() === auth.uid || (auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'))",
-                        '.write':
-                          "auth != null && (root.child('users').child(auth.uid).child('schoolId').val() === $schoolId || root.child('schools').child($schoolId).child('ownerId').val() === auth.uid || (auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'))",
-                      },
-                    },
-                    schoolUsers: {
-                      $schoolId: {
-                        '.read':
-                          "auth != null && auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'",
-                        '.write':
-                          "auth != null && auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'",
-                      },
-                    },
-                    publicAnnouncements: {
-                      '.read': true,
-                      '.write':
-                        "auth != null && auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'",
-                    },
-                    announcements: {
-                      '.read': 'auth != null',
-                      '.write':
-                        "auth != null && auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'",
-                    },
-                    inquiries: {
-                      '.read':
-                        "auth != null && auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'",
-                      $inquiryId: {
-                        '.write':
-                          "(!data.exists() && newData.hasChildren(['firstName', 'lastName', 'email', 'subject', 'message', 'createdAtMs'])) || (auth != null && auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com')",
-                      },
-                    },
-                    hardwareFeeds: {
-                      $deviceKey: {
-                        '.read': '$deviceKey.length >= 16',
-                        '.write': '$deviceKey.length >= 16',
-                      },
-                    },
-                    devices: {
-                      '.read':
-                        "auth != null && auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'",
-                      '.write':
-                        "auth != null && auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'",
-                      $deviceId: {
-                        '.read':
-                          "auth != null && (data.child('schoolId').val() === root.child('users').child(auth.uid).child('schoolId').val() || (auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'))",
-                      },
-                    },
-                    esp32Bridge: {
-                      health: {
-                        '.read': true,
-                        '.write':
-                          "auth != null && auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'",
-                      },
-                      schools: {
-                        $schoolKey: {
-                          '.read': '$schoolKey.length >= 2',
-                          '.write': 'auth != null',
-                        },
-                      },
-                      devices: {
-                        '.read':
-                          "auth != null && auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'",
-                        $chipId: {
-                          '.read': '$chipId.length >= 4',
-                          '.write': '$chipId.length >= 4',
-                        },
-                      },
-                    },
-                  },
-                },
-                null,
-                2
-              );
+              const rtdbRulesJson = JSON.stringify(databaseRules, null, 2);
               const isBridgeReady = rtdbBridgeStatus?.ready === true;
               return (
                 <div
@@ -7138,8 +7101,8 @@ export function ConsolePage({
                       />
                       <span>
                         {isBridgeReady
-                          ? 'ESP32 Firebase RTDB Bridge Active (HTTP 200 OK — Zero 302)'
-                          : `Action Needed Once: Publish RTDB Bridge Rules (Status ${
+                          ? 'Firebase RTDB reachable; ESP32 feed access uses the scoped BellCraft API'
+                          : `Firebase RTDB health endpoint unavailable (Status ${
                               rtdbBridgeStatus?.status ?? 'Checking...'
                             })`}
                       </span>
@@ -7190,11 +7153,12 @@ export function ConsolePage({
                   </div>
                   {!isBridgeReady && (
                     <p className="mt-2 text-[11px] text-amber-900 dark:text-amber-200 leading-relaxed">
-                      <strong>Why ESP32 gets 401:</strong> Firebase Realtime Database blocks ESP32
-                      requests to <span className="font-mono">esp32Bridge</span> until you publish
-                      the updated rules once. Click <strong>Copy RTDB Rules</strong>, click{' '}
-                      <strong>Open Firebase Rules</strong>, replace the JSON and click{' '}
-                      <strong>Publish</strong>, then click <strong>Verify Bridge</strong>.
+                      Generate firmware from the deployed BellCraft host, not localhost. Publish the
+                      restricted rules after reflashing every controller. The generated
+                      sketch embeds this school&apos;s device key and reads only its live/schedule
+                      streams through the BellCraft API. Do not restore public reads on{' '}
+                      <span className="font-mono">hardwareFeeds</span> or{' '}
+                      <span className="font-mono">esp32Bridge</span>.
                     </p>
                   )}
                 </div>
@@ -7346,11 +7310,12 @@ export function ConsolePage({
               const selectedFirmwareSchool =
                 schools.find((s) => s.id === firmwareSchoolId) || null;
               const escapeCpp = (val: string) => val.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+              const safeBackendBaseUrl = escapeCpp(window.location.origin);
               const rawSchoolName = selectedFirmwareSchool?.schoolName || '';
               const safeSchoolNameLiteral = escapeCpp(rawSchoolName);
-              const targetSchoolKeyPreview = rawSchoolName
-                ? toSchoolBridgeKey(rawSchoolName)
-                : '';
+              const safeHardwareDeviceKey = escapeCpp(
+                selectedFirmwareSchool?.hardware?.config?.deviceKey || ''
+              );
               const wifiNetworkRowsCpp = firmwareWifiNetworks
                 .map((net, idx) => {
                   const ssidFallback = idx === 0 ? 'SCHOOL_WIFI_NAME' : `SCHOOL_WIFI_${idx + 1}_NAME`;
@@ -7368,7 +7333,7 @@ export function ConsolePage({
               const sketch = `/*
   ============================================================
   BellCraft Automatic School Bell
-  ESP32 FIRMWARE V2.36 - 2-WAY AUTO/MANUAL SYNC + MANUAL CLOUD RING + LOCK + KEYPAD
+  ESP32 FIRMWARE V2.39 - 2-WAY AUTO/MANUAL SYNC + MANUAL CLOUD RING + LOCK + KEYPAD
 
   Dual-Core Separation (Zero Lag, Zero Flash Stalls, Low Heat):
   - CORE 1 (hardwareControlTask, Priority 3 + IRAM GPIO Interrupts):
@@ -7419,10 +7384,11 @@ ${wifiNetworkRowsCpp}
 };
 const int WIFI_NETWORK_COUNT = sizeof(WIFI_NETWORKS) / sizeof(WIFI_NETWORKS[0]);
 
-// 2. FIREBASE RTDB CONFIGURATION (Public HTTPS, Zero 302)
-const char* RTDB_URL    = "${REALTIME_DB_URL}";
+// 2. BELLCRAFT API CONFIGURATION (Device-key scoped, server-authenticated feed access)
+const char* BACKEND_API_URL = "${safeBackendBaseUrl}";
 const char* SCHOOL_NAME = "${safeSchoolNameLiteral}";
-const char* FW_VERSION  = "2.37";
+const char* HARDWARE_DEVICE_KEY = "${safeHardwareDeviceKey}";
+const char* FW_VERSION  = "2.39";
 
 // 3. RELAY, BUTTONS, 4x4 KEYPAD, LEDS & I2C LCD/RTC CONFIGURATION
 int activeRelayPin = ${safePin};
@@ -7601,6 +7567,7 @@ unsigned long lastOfflineCheckMs   = 0;
 unsigned long lastOfflineLogMs     = 0;
 unsigned long lastSchedSyncTryMs   = 0;
 unsigned long lastPresencePingMs   = 0;
+unsigned long lastAckAttemptMs     = 0;
 unsigned long lastLcdRefreshMs     = 0;
 unsigned long lastBrowseAtMs       = 0;
 unsigned long lcdNoticeUntilMs     = 0;
@@ -7882,7 +7849,14 @@ void findCurrentAndNextSlotSnapshot(time_t nowEpoch, const char* dateBuf, const 
         strlen(s.endTime) == 5 ? s.endTime : s.time);
       isCur = startAt > 0 && endAt > startAt && nowEpoch >= startAt && nowEpoch <= endAt;
     } else {
-      bool dayMatches = (s.dayMask & (1 << wday)) != 0;
+      bool overnight = strlen(s.endTime) == 5 && strcmp(s.endTime, s.time) < 0;
+      bool dayMatches = false;
+      if (overnight && strcmp(hmBuf, s.endTime) < 0) {
+        int previousWday = (wday + 6) % 7;
+        dayMatches = (s.dayMask & (1 << previousWday)) != 0;
+      } else {
+        dayMatches = (s.dayMask & (1 << wday)) != 0;
+      }
       if (!dayMatches) continue;
       if (strlen(s.endTime) == 5 && strcmp(s.endTime, s.time) > 0) {
         isCur = (strcmp(hmBuf, s.time) >= 0 && strcmp(hmBuf, s.endTime) < 0);
@@ -9193,21 +9167,23 @@ void maintainWiFi() {
 }
 
 // Core 0 ONLY (reuses dedicated deviceHttp keep-alive socket)
-void sendCommandAck(const String& cmdId) {
-  if (!wifiLinkUp || WiFi.status() != WL_CONNECTED || chipIdHex.length() < 4 || cmdId.length() == 0) return;
-  String devUrl = String(RTDB_URL) + "/esp32Bridge/devices/" + chipIdHex + ".json";
+bool sendCommandAck(const String& cmdId) {
+  if (!wifiLinkUp || WiFi.status() != WL_CONNECTED || strlen(HARDWARE_DEVICE_KEY) < 30 || cmdId.length() == 0) return false;
+  String devUrl = String(BACKEND_API_URL) + "/api/esp32/feed/status";
   deviceHttp.setReuse(true);
   deviceHttp.setConnectTimeout(SYNC_HTTP_TIMEOUT_MS);
   deviceHttp.setTimeout(SYNC_HTTP_TIMEOUT_MS);
   if (deviceHttp.begin(devUrl)) {
     deviceHttp.addHeader("Content-Type", "application/json");
+    deviceHttp.addHeader("X-Hardware-Key", HARDWARE_DEVICE_KEY);
     String payload = "{\\"lastAckCommandId\\":\\"" + sanitizeJsonText(cmdId) + "\\","
                    + "\\"lastAckAtMs\\":{\\".sv\\":\\"timestamp\\"},"
                    + "\\"lastSeenMs\\":{\\".sv\\":\\"timestamp\\"}}";
-    int code = deviceHttp.PATCH(payload);
-    if (code > 0) {
+    int code = deviceHttp.POST(payload);
+    if (code >= 200 && code < 300) {
       String resp = deviceHttp.getString();
       syncClockFromRtdbServerTsJson(resp);
+      return true;
     } else {
       closeDeviceSocket();
     }
@@ -9216,11 +9192,12 @@ void sendCommandAck(const String& cmdId) {
   } else {
     closeDeviceSocket();
   }
+  return false;
 }
 
 // Core 0 ONLY (uses dedicated deviceHttp keep-alive socket -> ZERO collision with pollHttp!)
 void sendFastPresencePing() {
-  if (!wifiLinkUp || WiFi.status() != WL_CONNECTED || chipIdHex.length() < 4 || consecutivePollFails >= 1) return;
+  if (!wifiLinkUp || WiFi.status() != WL_CONNECTED || strlen(HARDWARE_DEVICE_KEY) < 30 || consecutivePollFails >= 1) return;
   lockState();
   bool manSnap = espManualMode;
   bool lockSnap = KEYPAD_ENABLED && keypadLockEnabled && (keypadPinHash.length() == 64) && !keypadUnlocked;
@@ -9231,12 +9208,13 @@ void sendFastPresencePing() {
   pendingHwModeReport = false;
   unlockState();
 
-  String devUrl = String(RTDB_URL) + "/esp32Bridge/devices/" + chipIdHex + ".json";
+  String devUrl = String(BACKEND_API_URL) + "/api/esp32/feed/status";
   deviceHttp.setReuse(true);
   deviceHttp.setConnectTimeout(POLL_HTTP_TIMEOUT_MS);
   deviceHttp.setTimeout(POLL_HTTP_TIMEOUT_MS);
   if (deviceHttp.begin(devUrl)) {
     deviceHttp.addHeader("Content-Type", "application/json");
+    deviceHttp.addHeader("X-Hardware-Key", HARDWARE_DEVICE_KEY);
     String payload = String("{\\"lastSeenMs\\":{\\".sv\\":\\"timestamp\\"}");
     if (secDirty || hwModeDirty) {
       payload += ",\\"hardwareManualMode\\":" + String(manSnap ? "true" : "false")
@@ -9247,8 +9225,8 @@ void sendFastPresencePing() {
                + ",\\"hwModeChangedAtMs\\":{\\".sv\\":\\"timestamp\\"}";
     }
     payload += "}";
-    int code = deviceHttp.PATCH(payload);
-    if (code > 0) {
+    int code = deviceHttp.POST(payload);
+    if (code >= 200 && code < 300) {
       String resp = deviceHttp.getString();
       syncClockFromRtdbServerTsJson(resp);
     } else {
@@ -9273,13 +9251,14 @@ void sendFastPresencePing() {
 
 // Core 0 ONLY
 void reportSyncedSchedulesToDashboard(int itemCount, const String& summaryText) {
-  if (!wifiLinkUp || WiFi.status() != WL_CONNECTED || chipIdHex.length() < 4) return;
-  String devUrl = String(RTDB_URL) + "/esp32Bridge/devices/" + chipIdHex + ".json";
+  if (!wifiLinkUp || WiFi.status() != WL_CONNECTED || strlen(HARDWARE_DEVICE_KEY) < 30) return;
+  String devUrl = String(BACKEND_API_URL) + "/api/esp32/feed/status";
   deviceHttp.setReuse(true);
   deviceHttp.setConnectTimeout(SYNC_HTTP_TIMEOUT_MS);
   deviceHttp.setTimeout(SYNC_HTTP_TIMEOUT_MS);
   if (deviceHttp.begin(devUrl)) {
     deviceHttp.addHeader("Content-Type", "application/json");
+    deviceHttp.addHeader("X-Hardware-Key", HARDWARE_DEVICE_KEY);
     String clk = getCurrentClockStamp();
     String payload = "{\\"syncedActivityCount\\":" + String(itemCount) + ","
                    + "\\"syncedActivitiesSummary\\":\\"" + sanitizeJsonText(summaryText) + "\\","
@@ -9288,8 +9267,8 @@ void reportSyncedSchedulesToDashboard(int itemCount, const String& summaryText) 
                    + (clk.length() > 0 ? "\\"espClockStamp\\":\\"" + clk + "\\"," : "")
                    + "\\"lastScheduleSyncMs\\":{\\".sv\\":\\"timestamp\\"},"
                    + "\\"lastSeenMs\\":{\\".sv\\":\\"timestamp\\"}}";
-    int code = deviceHttp.PATCH(payload);
-    if (code > 0) {
+    int code = deviceHttp.POST(payload);
+    if (code >= 200 && code < 300) {
       deviceHttp.getString();
     } else {
       closeDeviceSocket();
@@ -9302,7 +9281,7 @@ void reportSyncedSchedulesToDashboard(int itemCount, const String& summaryText) 
 
 // Core 0 ONLY
 void syncDeviceHeartbeat() {
-  if (!wifiLinkUp || WiFi.status() != WL_CONNECTED || consecutivePollFails >= 1) return;
+  if (!wifiLinkUp || WiFi.status() != WL_CONNECTED || strlen(HARDWARE_DEVICE_KEY) < 30 || consecutivePollFails >= 1) return;
 
   lockState();
   int slotCntSnap = offlineSlotCount;
@@ -9317,18 +9296,18 @@ void syncDeviceHeartbeat() {
   pendingHwModeReport = false;
   unlockState();
 
-  String devUrl = String(RTDB_URL) + "/esp32Bridge/devices/" + chipIdHex + ".json";
+  String devUrl = String(BACKEND_API_URL) + "/api/esp32/feed/status";
   deviceHttp.setReuse(true);
   deviceHttp.setConnectTimeout(SYNC_HTTP_TIMEOUT_MS);
   deviceHttp.setTimeout(SYNC_HTTP_TIMEOUT_MS);
 
   if (deviceHttp.begin(devUrl)) {
     deviceHttp.addHeader("Content-Type", "application/json");
-    String reqKey = normalizeSchoolKey(String(SCHOOL_NAME));
+    deviceHttp.addHeader("X-Hardware-Key", HARDWARE_DEVICE_KEY);
     String clk = getCurrentClockStamp();
     String payload = "{\\"chipId\\":\\"" + chipIdHex + "\\","
-                   + "\\"requestedSchoolName\\":\\"" + String(SCHOOL_NAME) + "\\","
-                   + "\\"requestedSchoolKey\\":\\"" + reqKey + "\\","
+                   + "\\"schoolName\\":\\"" + sanitizeJsonText(String(SCHOOL_NAME)) + "\\","
+                   + "\\"schoolKey\\":\\"" + normalizeSchoolKey(String(SCHOOL_NAME)) + "\\","
                    + "\\"relayPin\\":" + String(pinSnap) + ","
                    + "\\"firmwareVersion\\":\\"" + String(FW_VERSION) + "\\","
                    + "\\"nvsSaved\\":" + String(nvsSnap ? "true" : "false") + ","
@@ -9341,8 +9320,8 @@ void syncDeviceHeartbeat() {
                    + "\\"espTimezoneOffsetMin\\":" + String(tzSnap) + ","
                    + (clk.length() > 0 ? "\\"espClockStamp\\":\\"" + clk + "\\"," : "")
                    + "\\"lastSeenMs\\":{\\".sv\\":\\"timestamp\\"}}";
-    int pCode = deviceHttp.PATCH(payload);
-    if (pCode > 0) {
+    int pCode = deviceHttp.POST(payload);
+    if (pCode >= 200 && pCode < 300) {
       String pResp = deviceHttp.getString();
       syncClockFromRtdbServerTsJson(pResp);
     } else {
@@ -9354,68 +9333,6 @@ void syncDeviceHeartbeat() {
       closeDeviceSocket();
     }
     lastPresencePingMs = millis();
-  }
-
-  if (deviceHttp.begin(devUrl)) {
-    int getCode = deviceHttp.GET();
-    if (getCode == HTTP_CODE_OK) {
-      String body = deviceHttp.getString();
-      if (body != "null") {
-        DynamicJsonDocument doc(1024);
-        if (!deserializeJson(doc, body)) {
-          bool manualUnassigned = doc["manualUnassigned"] | false;
-          String assignedKey    = doc["schoolKey"] | "";
-          String assignedName   = doc["schoolName"] | "";
-
-          bool nvsAssignDirty = false;
-          bool newAssignVal = true;
-          bool nvsKeyDirty = false;
-          String newKeyVal = "";
-
-          lockState();
-          if (manualUnassigned) {
-            if (deviceAssigned) nvsAssignDirty = true;
-            deviceAssigned = false;
-            newAssignVal = false;
-            if (activeSchoolKey.length() > 0) { activeSchoolKey = ""; nvsKeyDirty = true; newKeyVal = ""; }
-            pendingCloud.hasStop = true;
-          } else if (doc.containsKey("assigned") && !(doc["assigned"] | false)) {
-            if (deviceAssigned) nvsAssignDirty = true;
-            deviceAssigned = false;
-            newAssignVal = false;
-            if (activeSchoolKey.length() > 0) { activeSchoolKey = ""; nvsKeyDirty = true; newKeyVal = ""; }
-            pendingCloud.hasStop = true;
-          } else if (assignedKey.length() >= 2) {
-            if (!deviceAssigned) { deviceAssigned = true; nvsAssignDirty = true; newAssignVal = true; }
-            if (assignedKey != activeSchoolKey) {
-              activeSchoolKey = assignedKey;
-              nvsKeyDirty = true;
-              newKeyVal = activeSchoolKey;
-              lastSyncedScheduleTs = 0.0;
-              pendingScheduleSync = true;
-              pendingLcdRefresh = true;
-              lastPollMs = 0;
-            }
-            if (assignedName.length() > 0 && assignedName != lastLinkedSchool) {
-              lastLinkedSchool = assignedName;
-              Serial.println("Linked exclusively to school: " + assignedName);
-            }
-          }
-          if (activeSchoolKey.length() < 2 && strlen(SCHOOL_NAME) > 0 && deviceAssigned) {
-            activeSchoolKey = normalizeSchoolKey(String(SCHOOL_NAME));
-            nvsKeyDirty = true;
-            newKeyVal = activeSchoolKey;
-          }
-          unlockState();
-
-          // NVS Flash writes OUTSIDE sysMutex
-          if (nvsAssignDirty) preferences.putBool("assigned", newAssignVal);
-          if (nvsKeyDirty) preferences.putString("schoolKey", newKeyVal);
-        }
-      }
-    } else {
-      closeDeviceSocket();
-    }
   }
 }
 
@@ -9501,23 +9418,25 @@ int parseSchedulesVariantIntoStaging(JsonVariant schedVar, OfflineBellSlot* dstS
 // Core 0 ONLY
 void syncOfflineScheduleCache() {
   lockState();
-  bool okToRun = wifiLinkUp && (WiFi.status() == WL_CONNECTED) && deviceAssigned && (activeSchoolKey.length() >= 2);
+  bool okToRun = wifiLinkUp && (WiFi.status() == WL_CONNECTED) && deviceAssigned &&
+                 (activeSchoolKey.length() >= 2) && (strlen(HARDWARE_DEVICE_KEY) >= 30);
   String schoolKeySnap = activeSchoolKey;
   unlockState();
   if (!okToRun) return;
 
-  // Free secondary socket only if contiguous heap is tight; keep warm pollHttp TLS connection to RTDB_URL!
+  // Free secondary socket only if contiguous heap is tight; keep warm pollHttp TLS connection to the API!
   if (ESP.getMaxAllocHeap() < 48000) {
     closeDeviceSocket();
   }
 
-  String schedUrl = String(RTDB_URL) + "/esp32Bridge/schools/" + schoolKeySnap + "/schedules.json";
+  String schedUrl = String(BACKEND_API_URL) + "/api/esp32/feed/scheduleSync";
   WiFi.setSleep(false); // Full RF speed while downloading full timetable JSON
   pollHttp.setReuse(true);
   pollHttp.setConnectTimeout(SYNC_HTTP_TIMEOUT_MS);
   pollHttp.setTimeout(SYNC_HTTP_TIMEOUT_MS);
 
   if (pollHttp.begin(schedUrl)) {
+    pollHttp.addHeader("X-Hardware-Key", HARDWARE_DEVICE_KEY);
     const char* hdrKeys[] = {"Date"};
     pollHttp.collectHeaders(hdrKeys, 1);
     int code = pollHttp.GET();
@@ -9640,7 +9559,7 @@ void pollSchoolBell() {
   bool manualSnap = espManualMode;
   unlockState();
 
-  if (!assignedSnap || schoolKeySnap.length() < 2) {
+  if (!assignedSnap || schoolKeySnap.length() < 2 || strlen(HARDWARE_DEVICE_KEY) < 30) {
     lockState();
     pendingCloud.hasStop = true;
     unlockState();
@@ -9648,7 +9567,7 @@ void pollSchoolBell() {
   }
   if (!wifiLinkUp || WiFi.status() != WL_CONNECTED) return;
 
-  String url = String(RTDB_URL) + "/esp32Bridge/schools/" + schoolKeySnap + "/live.json";
+  String url = String(BACKEND_API_URL) + "/api/esp32/feed/live";
   unsigned long nowPollMs = millis();
   if (lastPollUrl != url || (lastTlsRefreshMs > 0 && nowPollMs - lastTlsRefreshMs >= TLS_REFRESH_INTERVAL_MS)) {
     pollHttp.end();
@@ -9665,6 +9584,7 @@ void pollSchoolBell() {
     pollHttp.end();
     return;
   }
+  pollHttp.addHeader("X-Hardware-Key", HARDWARE_DEVICE_KEY);
   const char* hdrKeys[] = {"Date"};
   pollHttp.collectHeaders(hdrKeys, 1);
   int httpCode = pollHttp.GET();
@@ -10014,11 +9934,14 @@ void networkSyncTask(void* pvParameters) {
       bool nvsSnap = nvsVerified;
       unlockState();
 
-      if (ackId.length() > 0 && !ringing && consecutivePollFails == 0) {
-        lockState();
-        pendingAckCmdId = "";
-        unlockState();
-        sendCommandAck(ackId);
+      if (ackId.length() > 0 && !ringing && consecutivePollFails == 0 &&
+          (lastAckAttemptMs == 0 || nowMs - lastAckAttemptMs >= 1500)) {
+        lastAckAttemptMs = nowMs;
+        if (sendCommandAck(ackId)) {
+          lockState();
+          if (pendingAckCmdId == ackId) pendingAckCmdId = "";
+          unlockState();
+        }
         ranHeavySyncThisPass = true;
       }
       if (!ranHeavySyncThisPass && !ringing && consecutivePollFails == 0 && (lastHeartbeatMs == 0 || nowMs - lastHeartbeatMs >= HEARTBEAT_INTERVAL_MS)) {
@@ -10157,7 +10080,13 @@ void checkOfflineSchedule() {
       dayMatches = examStartAt > 0 && examEndAt > examStartAt &&
         nowEpoch >= examStartAt && nowEpoch <= examEndAt + 15;
     } else {
-      dayMatches = (s.dayMask & (1 << t.tm_wday)) != 0;
+      bool overnight = strlen(s.endTime) == 5 && strcmp(s.endTime, s.time) < 0;
+      if (overnight && strcmp(hmBuf, s.endTime) <= 0) {
+        int previousWday = (t.tm_wday + 6) % 7;
+        dayMatches = (s.dayMask & (1 << previousWday)) != 0;
+      } else {
+        dayMatches = (s.dayMask & (1 << t.tm_wday)) != 0;
+      }
     }
     if (!dayMatches) continue;
 
@@ -10345,8 +10274,8 @@ void loop() {
                 <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-950 text-slate-100 overflow-hidden">
                   <div className="px-4 py-2.5 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
                     <span className="font-mono text-[11px] text-cyan-300 truncate">
-                      Feed: {REALTIME_DB_URL}/esp32Bridge/schools/
-                      {targetSchoolKeyPreview || '<SCHOOL_KEY>'}/live.json
+                      Feed: {REALTIME_DB_URL}/hardwareFeeds/
+                      {safeHardwareDeviceKey || '<SELECT A SCHOOL WITH A DEVICE KEY>'}/live.json
                     </span>
                     <button
                       type="button"

@@ -49,9 +49,13 @@ import {
   Weekday,
 } from '../types';
 import { parseLocalDateTimeMs } from '../utils/scheduleDateTime';
+import { isRecurringScheduleActive, matchesRecurringScheduleDay } from '../utils/scheduleTime';
 
 const COMPANY_ADMIN_EMAIL = 'niyomungeritheophile02@gmail.com';
+export const MAX_HARDWARE_SCHEDULES = 60;
 const CACHE_PREFIX = 'bellcraft_cache_v1';
+
+class ApiAuthorizationError extends Error {}
 
 function safeStorageGet<T>(key: string): T | null {
   try {
@@ -194,7 +198,7 @@ function createDeviceId(schoolId: string): string {
 }
 
 function createDeviceKey(): string {
-  return `bc_hw_${crypto.randomUUID().replace(/-/g, '').slice(0, 24)}`;
+  return `bc_hw_${crypto.randomUUID().replace(/-/g, '')}`;
 }
 
 function normalizeHardwareState(schoolId: string, raw: unknown): SchoolHardwareState | undefined {
@@ -259,7 +263,10 @@ function normalizeHardwareState(schoolId: string, raw: unknown): SchoolHardwareS
   const status: HardwareStatus = {
     online: Boolean(lastHeartbeatMs && Date.now() - lastHeartbeatMs < 120_000),
     lastHeartbeatMs,
-    relayState: stRaw.relayState === 'RINGING' ? 'RINGING' : 'IDLE',
+    relayState:
+      stRaw.relayState === 'RINGING' || stRaw.relayState === 'IDLE'
+        ? stRaw.relayState
+        : 'UNKNOWN',
     ipAddress: typeof stRaw.ipAddress === 'string' ? stRaw.ipAddress : undefined,
     firmwareVersion: typeof stRaw.firmwareVersion === 'string' ? stRaw.firmwareVersion : undefined,
     lastAckCommandId:
@@ -326,8 +333,24 @@ async function requireAuthenticatedUser(): Promise<User> {
   return current;
 }
 
+async function authenticatedApiFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+  const current = await requireAuthenticatedUser();
+  const headers = new Headers(init.headers);
+  headers.set('Authorization', `Bearer ${await current.getIdToken()}`);
+  const response = await fetch(input, { ...init, headers });
+  if (response.status === 401 || response.status === 403) {
+    const body = (await response.clone().json().catch(() => ({}))) as { error?: string };
+    throw new ApiAuthorizationError(body.error || 'The signed-in user is not authorized for this API.');
+  }
+  return response;
+}
+
 function isFirebaseAdmin(firebaseUser: User | null): boolean {
-  return Boolean(firebaseUser?.email && firebaseUser.email.toLowerCase() === COMPANY_ADMIN_EMAIL);
+  return Boolean(
+    firebaseUser?.emailVerified &&
+      firebaseUser.email &&
+      firebaseUser.email.toLowerCase() === COMPANY_ADMIN_EMAIL
+  );
 }
 
 async function resolveAssignedUserProfile(firebaseUser: User): Promise<AuthUser | null> {
@@ -795,7 +818,7 @@ export async function createSchool(
       hardware: {
         config: initialHardwareConfig,
         status: {
-          relayState: 'IDLE',
+          relayState: 'UNKNOWN',
         },
         lastSyncedAtMs: now,
       },
@@ -818,7 +841,7 @@ export async function createSchool(
       hardware: {
         config: initialHardwareConfig,
         command: null,
-        status: { online: false, lastHeartbeatMs: null, relayState: 'IDLE' },
+        status: { online: false, lastHeartbeatMs: null, relayState: 'UNKNOWN' },
         lastSyncedAtMs: now,
       },
     };
@@ -828,16 +851,19 @@ export async function createSchool(
 }
 
 export async function deleteSchool(schoolId: string): Promise<void> {
-  await requireAuthenticatedUser();
+  const current = await requireAuthenticatedUser();
+  if (!isFirebaseAdmin(current)) {
+    throw new Error('Only verified BellCraft Company Admin can delete a school.');
+  }
   const path = `schools/${schoolId}`;
   try {
-    await Promise.all([
-      remove(ref(rtdb, `schedules/${schoolId}`)),
-      remove(ref(rtdb, `zones/${schoolId}`)),
-      remove(ref(rtdb, `logs/${schoolId}`)),
-      remove(ref(rtdb, `schoolUsers/${schoolId}`)),
-      remove(ref(rtdb, path)),
-    ]);
+    await update(ref(rtdb), {
+      [`schedules/${schoolId}`]: null,
+      [`zones/${schoolId}`]: null,
+      [`logs/${schoolId}`]: null,
+      [`schoolUsers/${schoolId}`]: null,
+      [path]: null,
+    });
   } catch (error) {
     handleDatabaseError(error, OperationType.DELETE, path);
   }
@@ -1126,14 +1152,24 @@ export async function updateSchoolSettings(
         modeActionAtMs: resolvedModeAtMs ?? modeNow,
         updatedAtMs: typeof d.updatedAtMs === 'number' ? d.updatedAtMs : modeNow,
       };
+      const deviceKey = normalizeHardwareState(schoolId, d.hardware)?.config.deviceKey;
       await Promise.race([
         Promise.all([
           patchRtdbRest(`esp32Bridge/schools/${schoolKey}/live`, liveModePatch).catch(() => false),
           update(ref(rtdb, `esp32Bridge/schools/${schoolKey}/live`), liveModePatch).catch(() => {}),
+          ...(deviceKey && deviceKey.length >= 30
+            ? [
+                update(ref(rtdb, `hardwareFeeds/${deviceKey}/live`), liveModePatch).catch(
+                  (error: unknown) => {
+                    console.error('Hardware mode feed update failed:', error);
+                  }
+                ),
+              ]
+            : []),
         ]),
         new Promise<void>((resolve) => window.setTimeout(resolve, 2500)),
       ]);
-      fetch(`/api/hardware/${encodeURIComponent(schoolId)}/sync`, {
+      authenticatedApiFetch(`/api/hardware/${encodeURIComponent(schoolId)}/sync`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1199,12 +1235,23 @@ export async function syncAutoRingFromHardwareButton(
     updatedAtMs: now,
   };
 
-  await Promise.all([
+  const deviceKey = school.hardware?.config?.deviceKey || '';
+  const results = await Promise.all([
     patchRtdbRest(`schools/${school.id}`, schoolPatch).catch(() => false),
     update(ref(rtdb, `schools/${school.id}`), schoolPatch).catch(() => false),
     patchRtdbRest(`esp32Bridge/schools/${schoolKey}/live`, livePatch).catch(() => false),
     update(ref(rtdb, `esp32Bridge/schools/${schoolKey}/live`), livePatch).catch(() => false),
-    fetch(`/api/hardware/${encodeURIComponent(school.id)}/sync`, {
+    ...(deviceKey.length >= 30
+      ? [
+          update(ref(rtdb, `hardwareFeeds/${deviceKey}/live`), livePatch)
+            .then(() => true)
+            .catch((error: unknown) => {
+              console.error('Hardware mode feed update failed:', error);
+              return false;
+            }),
+        ]
+      : []),
+    authenticatedApiFetch(`/api/hardware/${encodeURIComponent(school.id)}/sync`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1213,8 +1260,16 @@ export async function syncAutoRingFromHardwareButton(
         autoRingEnabled: Boolean(autoRingEnabled),
         serviceLocked: Boolean(school.serviceLocked ?? false),
       }),
-    }).catch(() => {}),
+    })
+      .then((response) => response.ok)
+      .catch((error: unknown) => {
+        console.error('Hardware mode API synchronization failed:', error);
+        return false;
+      }),
   ]);
+  if (deviceKey.length >= 30 && results[4] !== true) {
+    throw new Error('The system mode changed, but the ESP32 mode feed could not be updated.');
+  }
 }
 
 export async function setSchoolServiceLock(
@@ -1235,6 +1290,7 @@ export async function setSchoolServiceLock(
   const now = Date.now();
   const nextLocked = Boolean(locked);
   const schoolKey = toSchoolBridgeKey(school.schoolName);
+  const deviceKey = school.hardware?.config?.deviceKey || '';
   const restoredEnabled = Boolean(school.hardware?.config?.enabled ?? true);
   authoritativeLockOverrides.set(school.id, { locked: nextLocked, atMs: now });
 
@@ -1273,32 +1329,64 @@ export async function setSchoolServiceLock(
   };
 
   try {
-    const [schoolRestOk, liveRestOk, schedRestOk] = await Promise.all([
+    const [schoolRestOk, liveRestOk, schedRestOk, schoolSdkOk, liveSdkOk, schedSdkOk] = await Promise.all([
       patchRtdbRest(`schools/${school.id}`, schoolPatch),
       patchRtdbRest(`esp32Bridge/schools/${schoolKey}/live`, livePatch),
       patchRtdbRest(`esp32Bridge/schools/${schoolKey}/schedules`, schedulesPatch),
       update(ref(rtdb, `schools/${school.id}`), schoolPatch).catch(() => false),
       update(ref(rtdb, `esp32Bridge/schools/${schoolKey}/live`), livePatch).catch(() => false),
       update(ref(rtdb, `esp32Bridge/schools/${schoolKey}/schedules`), schedulesPatch).catch(() => false),
-      fetch(`/api/hardware/${encodeURIComponent(school.id)}/sync`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          schoolName: school.schoolName,
-          activeProfile: school.activeProfile,
-          autoRingEnabled: school.autoRingEnabled,
-          serviceLocked: nextLocked,
-        }),
-      }).catch(() => {}),
     ]);
 
-    if (!schoolRestOk && !liveRestOk) {
+    const [feedLiveRestOk, feedScheduleRestOk, feedLiveSdkOk, feedScheduleSdkOk] = deviceKey.length >= 30
+      ? await Promise.all([
+          patchRtdbRest(`hardwareFeeds/${deviceKey}/live`, livePatch).catch(() => false),
+          patchRtdbRest(`hardwareFeeds/${deviceKey}/scheduleSync`, schedulesPatch).catch(() => false),
+          update(ref(rtdb, `hardwareFeeds/${deviceKey}/live`), livePatch)
+            .then(() => true)
+            .catch(() => false),
+          update(ref(rtdb, `hardwareFeeds/${deviceKey}/scheduleSync`), schedulesPatch)
+            .then(() => true)
+            .catch(() => false),
+        ])
+      : [false, false, false, false];
+
+    const apiSync = authenticatedApiFetch(`/api/hardware/${encodeURIComponent(school.id)}/sync`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        schoolName: school.schoolName,
+        activeProfile: school.activeProfile,
+        autoRingEnabled: school.autoRingEnabled,
+        serviceLocked: nextLocked,
+      }),
+    })
+      .then((response) => response.ok)
+      .catch((error: unknown) => {
+        console.error('Hardware bridge lock synchronization failed:', error);
+        return false;
+      });
+
+    if (!schoolRestOk && !schoolSdkOk) {
       throw new Error(
         `Unable to save ${nextLocked ? 'OFF (LOCKED)' : 'ON'} state to Firebase Realtime Database.`
       );
     }
-    if (!schedRestOk) {
-      void update(ref(rtdb, `esp32Bridge/schools/${schoolKey}/schedules`), schedulesPatch).catch(() => {});
+    if (!schedRestOk && !schedSdkOk) {
+      throw new Error('Unable to synchronize the school service-lock schedule state.');
+    }
+    if (
+      deviceKey.length >= 30 &&
+      ((!feedLiveRestOk && !feedLiveSdkOk) ||
+        (!feedScheduleRestOk && !feedScheduleSdkOk))
+    ) {
+      throw new Error('Unable to synchronize the hardware device service-lock state.');
+    }
+    if (!liveRestOk && !liveSdkOk && (!feedLiveRestOk && !feedLiveSdkOk)) {
+      throw new Error('Unable to synchronize the hardware live state.');
+    }
+    if (!(await apiSync)) {
+      console.error('Hardware bridge lock synchronization was not confirmed by the API.');
     }
 
     const cachedWs = getCachedWorkspace(school.id);
@@ -1749,6 +1837,13 @@ export async function createBellSchedule(
   }
   validateExamInterval(profile, examStartDate, time, examEndDate, endTime);
 
+  const existingSchedules = await get(ref(rtdb, `schedules/${schoolId}`));
+  if (Object.keys(existingSchedules.val() || {}).length >= MAX_HARDWARE_SCHEDULES) {
+    throw new Error(
+      `This ESP32 supports up to ${MAX_HARDWARE_SCHEDULES} schedules. Delete an existing schedule before adding another.`
+    );
+  }
+
   const newRef = push(ref(rtdb, `schedules/${schoolId}`));
   const newId = newRef.key || createDocId('sch');
   const path = `schedules/${schoolId}/${newId}`;
@@ -2056,26 +2151,13 @@ function mergeAnnouncementsById(lists: AnnouncementItem[][]): AnnouncementItem[]
  * Strictly excludes registered-school-only announcements (`audience === 'schools'` or untagged legacy items).
  */
 export async function listPublicAnnouncements(): Promise<AnnouncementItem[]> {
-  const [publicSnapResult, legacySnapResult] = await Promise.all([
-    fastRtdbGet('publicAnnouncements', { publicRead: true }).catch(() => null),
-    fastRtdbGet('announcements').catch(() => null),
-  ]);
-
-  const fromPublicNode =
-    publicSnapResult && publicSnapResult.exists
-      ? mapAnnouncementSnapshot(publicSnapResult.val, 'public').filter(
-          (item) => item.audience === 'public' || item.audience === 'all'
-        )
-      : [];
-
-  const fromLegacyNode =
-    legacySnapResult && legacySnapResult.exists
-      ? mapAnnouncementSnapshot(legacySnapResult.val, 'schools').filter(
-          (item) => item.audience === 'public' || item.audience === 'all'
-        )
-      : [];
-
-  return mergeAnnouncementsById([fromPublicNode, fromLegacyNode]);
+  const publicSnapResult = await fastRtdbGet('publicAnnouncements', { publicRead: true });
+  const fromPublicNode = publicSnapResult.exists
+    ? mapAnnouncementSnapshot(publicSnapResult.val, 'public').filter(
+        (item) => item.audience === 'public' || item.audience === 'all'
+      )
+    : [];
+  return mergeAnnouncementsById([fromPublicNode]);
 }
 
 /**
@@ -2248,41 +2330,29 @@ export async function submitContactInquiry(input: {
     throw new Error('Please complete all fields before submitting.');
   }
 
-  const newRef = push(ref(rtdb, 'inquiries'));
-  const newId = newRef.key || createDocId('inq');
-  const path = `inquiries/${newId}`;
-  const now = Date.now();
-
-  const payload: Record<string, unknown> = {
-    id: newId,
+  const response = await fetch('/api/inquiries', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
     firstName,
     lastName,
     email,
     subject,
     message,
-    createdAtMs: now,
+    ...(schoolId ? { schoolId } : {}),
+    ...(schoolName ? { schoolName } : {}),
+    ...(senderRole ? { senderRole } : {}),
+    }),
+  });
+  const result = (await response.json().catch(() => ({}))) as {
+    ok?: boolean;
+    inquiry?: ContactInquiry;
+    error?: string;
   };
-  if (schoolId) payload.schoolId = schoolId;
-  if (schoolName) payload.schoolName = schoolName;
-  if (senderRole) payload.senderRole = senderRole;
-
-  try {
-    await set(ref(rtdb, path), payload);
-    return {
-      id: newId,
-      firstName,
-      lastName,
-      email,
-      subject,
-      message,
-      ...(schoolId ? { schoolId } : {}),
-      ...(schoolName ? { schoolName } : {}),
-      ...(senderRole ? { senderRole } : {}),
-      createdAtMs: now,
-    };
-  } catch (error) {
-    handleDatabaseError(error, OperationType.CREATE, path);
+  if (!response.ok || !result.inquiry) {
+    throw new Error(result.error || 'Unable to submit inquiry right now.');
   }
+  return result.inquiry;
 }
 
 export async function listContactInquiries(): Promise<ContactInquiry[]> {
@@ -2349,20 +2419,32 @@ export async function ensureSchoolHardwareInitialized(
     config,
     lastSyncedAtMs: now,
   });
-  await set(ref(rtdb, `hardwareFeeds/${config.deviceKey}/config`), {
-    schoolId: school.id,
-    schoolName: school.schoolName,
-    deviceId: config.deviceId,
-    enabled: config.enabled,
-    relayPin: config.relayPin,
-    defaultDurationSec: config.defaultDurationSec,
-    timezoneOffsetMinutes: config.timezoneOffsetMinutes,
-  }).catch(() => {});
+  await Promise.all([
+    set(ref(rtdb, `hardwareFeeds/${config.deviceKey}/config`), {
+      schoolId: school.id,
+      schoolName: school.schoolName,
+      deviceId: config.deviceId,
+      enabled: config.enabled,
+      relayPin: config.relayPin,
+      defaultDurationSec: config.defaultDurationSec,
+      timezoneOffsetMinutes: config.timezoneOffsetMinutes,
+    }),
+    update(ref(rtdb, `hardwareFeeds/${config.deviceKey}/live`), {
+      schoolId: school.id,
+      schoolName: school.schoolName,
+      enabled: config.enabled,
+      autoRingEnabled: school.autoRingEnabled,
+      activeProfile: school.activeProfile,
+      serviceLocked: Boolean(school.serviceLocked),
+      timezoneOffsetMinutes: config.timezoneOffsetMinutes,
+      updatedAtMs: now,
+    }),
+  ]);
 
   return {
     config,
     command: null,
-    status: { online: false, lastHeartbeatMs: null, relayState: 'IDLE' },
+    status: { online: false, lastHeartbeatMs: null, relayState: 'UNKNOWN' },
     lastSyncedAtMs: now,
   };
 }
@@ -2405,20 +2487,32 @@ export async function saveSchoolHardwareConfig(
       config: nextConfig,
       lastSyncedAtMs: now,
     });
-    await set(ref(rtdb, `hardwareFeeds/${nextConfig.deviceKey}/config`), {
-      schoolId,
-      deviceId: nextConfig.deviceId,
-      enabled: nextConfig.enabled,
-      relayPin: nextConfig.relayPin,
-      defaultDurationSec: nextConfig.defaultDurationSec,
-      timezoneOffsetMinutes: nextConfig.timezoneOffsetMinutes,
-      updatedAtMs: now,
-    }).catch(() => {});
+    await Promise.all([
+      set(ref(rtdb, `hardwareFeeds/${nextConfig.deviceKey}/config`), {
+        schoolId,
+        deviceId: nextConfig.deviceId,
+        enabled: nextConfig.enabled,
+        relayPin: nextConfig.relayPin,
+        defaultDurationSec: nextConfig.defaultDurationSec,
+        timezoneOffsetMinutes: nextConfig.timezoneOffsetMinutes,
+        updatedAtMs: now,
+      }),
+      update(ref(rtdb, `hardwareFeeds/${nextConfig.deviceKey}/live`), {
+        schoolId,
+        enabled: nextConfig.enabled,
+        relayPin: nextConfig.relayPin,
+        timezoneOffsetMinutes: nextConfig.timezoneOffsetMinutes,
+        updatedAtMs: now,
+      }),
+    ]);
+    if (currentConfig?.deviceKey && currentConfig.deviceKey !== nextConfig.deviceKey) {
+      await remove(ref(rtdb, `hardwareFeeds/${currentConfig.deviceKey}`));
+    }
 
     return {
       config: nextConfig,
       command: null,
-      status: { online: false, lastHeartbeatMs: null, relayState: 'IDLE' },
+      status: { online: false, lastHeartbeatMs: null, relayState: 'UNKNOWN' },
       lastSyncedAtMs: now,
     };
   } catch (error) {
@@ -2566,6 +2660,7 @@ export function findCurrentActiveSchedule(
 ): BellSchedule | null {
   const weekdays: Weekday[] = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
   const todayWeekday = weekdays[nowDate.getDay()];
+  const previousWeekday = weekdays[(nowDate.getDay() + 6) % 7];
   const todayISO = `${nowDate.getFullYear()}-${String(nowDate.getMonth() + 1).padStart(
     2,
     '0'
@@ -2590,15 +2685,20 @@ export function findCurrentActiveSchedule(
           nowDate.getTime() <= endAtMs
         );
       }
-      const dayMatches = s.examDate ? s.examDate === todayISO : s.days.includes(todayWeekday);
-      if (!dayMatches) return false;
-      if (s.endTime && s.endTime > s.time) {
-        return hhmm >= s.time && hhmm < s.endTime;
+      if (s.examDate) {
+        if (s.examDate !== todayISO) return false;
+        if (s.endTime && s.endTime > s.time) return hhmm >= s.time && hhmm < s.endTime;
+        if (s.endTime && s.endTime < s.time) return hhmm >= s.time || hhmm < s.endTime;
+        return hhmm === s.time;
       }
-      if (s.endTime && s.endTime < s.time) {
-        return hhmm >= s.time || hhmm < s.endTime;
-      }
-      return hhmm === s.time;
+      return isRecurringScheduleActive(
+        s.days,
+        s.time,
+        s.endTime || s.time,
+        todayWeekday,
+        previousWeekday,
+        hhmm
+      );
     })
     .sort((a, b) => a.time.localeCompare(b.time) || (a.endTime || '').localeCompare(b.endTime || ''));
 
@@ -2677,12 +2777,24 @@ export async function syncLiveCurrentActivityToBridge(
   };
   void patchRtdbRest(`esp32Bridge/schools/${schoolKey}/live`, payload).catch(() => false);
   void update(ref(rtdb, `esp32Bridge/schools/${schoolKey}/live`), payload).catch(() => {});
+  const deviceKey = school.hardware?.config?.deviceKey;
+  if (deviceKey && deviceKey.length >= 30) {
+    void Promise.all([
+      patchRtdbRest(`hardwareFeeds/${deviceKey}/live`, payload),
+      update(ref(rtdb, `hardwareFeeds/${deviceKey}/live`), payload),
+    ]).catch((error: unknown) => console.error('Hardware activity feed update failed:', error));
+  }
 }
 
 export async function syncHardwareScheduleSnapshot(
   school: SchoolConfig,
   schedules: BellSchedule[]
 ): Promise<HardwareSyncResult> {
+  if (schedules.length > MAX_HARDWARE_SCHEDULES) {
+    throw new Error(
+      `This ESP32 supports up to ${MAX_HARDWARE_SCHEDULES} schedules, but ${schedules.length} are configured.`
+    );
+  }
   schoolMetaCache.set(school.id, {
     id: school.id,
     schoolName: school.schoolName,
@@ -2746,7 +2858,7 @@ export async function syncHardwareScheduleSnapshot(
   }
 
   // 1. Sync to Express Server Hardware Bridge
-  fetch(`/api/hardware/${encodeURIComponent(school.id)}/sync`, {
+  authenticatedApiFetch(`/api/hardware/${encodeURIComponent(school.id)}/sync`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -2772,7 +2884,11 @@ export async function syncHardwareScheduleSnapshot(
         activeProfile: school.activeProfile,
         autoRingEnabled: school.autoRingEnabled,
         serviceLocked: resolvedLocked,
+        enabled: resolvedLocked ? false : config.enabled,
         timezoneOffsetMinutes: resolvedTzOffset,
+        keypadLockEnabled: Boolean(config.keypadLockEnabled ?? false),
+        ...(config.keypadPinHash ? { keypadPinHash: config.keypadPinHash } : {}),
+        keypadAutoLockSec: config.keypadAutoLockSec ?? 45,
         updatedAtMs: now,
         schedules: sanitizedSchedules.map((s) => ({
           id: s.id,
@@ -2850,15 +2966,35 @@ export async function syncHardwareScheduleSnapshot(
         }, 4500);
       });
 
-      const [restLiveOk, sdkLiveOk] = await Promise.all([
+      const feedScheduleOk = config.deviceKey.length >= 30
+        ? await Promise.race([
+            set(ref(rtdb, `hardwareFeeds/${config.deviceKey}/scheduleSync`), schedulesPayload)
+              .then(() => true)
+              .catch((error: unknown) => {
+                console.error('Hardware schedule feed update failed:', error);
+                return false;
+              }),
+            new Promise<boolean>((resolve) => window.setTimeout(() => resolve(false), 4500)),
+          ])
+        : false;
+      const [restLiveOk, sdkLiveOk, feedLiveOk] = await Promise.all([
         patchRtdbRest(`esp32Bridge/schools/${schoolKey}/live`, livePayload).catch(() => false),
         update(ref(rtdb, `esp32Bridge/schools/${schoolKey}/live`), livePayload)
           .then(() => true)
           .catch(() => false),
+        config.deviceKey.length >= 30
+          ? update(ref(rtdb, `hardwareFeeds/${config.deviceKey}/live`), livePayload)
+              .then(() => true)
+              .catch((error: unknown) => {
+                console.error('Hardware live feed update failed:', error);
+                return false;
+              })
+          : Promise.resolve(false),
       ]);
 
-      dbSynced = schedOk && (restLiveOk || sdkLiveOk);
-    } catch {
+      dbSynced = schedOk && feedScheduleOk && (restLiveOk || sdkLiveOk) && feedLiveOk;
+    } catch (error) {
+      console.error('Hardware schedule snapshot sync failed:', error);
       dbSynced = false;
     }
 
@@ -2866,17 +3002,6 @@ export async function syncHardwareScheduleSnapshot(
       set(ref(rtdb, 'esp32Bridge/health'), { ok: true, bridge: 'firebase-rtdb', updatedAtMs: now }).catch(
         () => {}
       );
-    }
-    if (config.deviceKey) {
-      set(ref(rtdb, `hardwareFeeds/${config.deviceKey}/scheduleSync`), {
-        schoolId: school.id,
-        schoolName: school.schoolName,
-        activeProfile: school.activeProfile,
-        autoRingEnabled: school.autoRingEnabled,
-        timezoneOffsetMinutes: resolvedTzOffset,
-        updatedAtMs: now,
-        schedules: sanitizedSchedules,
-      }).catch(() => {});
     }
   }
 
@@ -2921,15 +3046,24 @@ export async function dispatchHardwareRingCommand(
     expiresAtMs: now + durationSec * 1000,
   };
 
+  if (!input.deviceKey || input.deviceKey.length < 30) {
+    throw new Error('A valid hardware device key is required to send a bell command.');
+  }
+
   // 1. Send to Express Hardware Bridge immediately
-  fetch(`/api/hardware/${encodeURIComponent(schoolId)}/command`, {
+  authenticatedApiFetch(`/api/hardware/${encodeURIComponent(schoolId)}/command`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       ...command,
-      deviceKey: input.deviceKey,
     }),
-  }).catch(() => {});
+  })
+    .then((response) => {
+      if (!response.ok) {
+        console.error(`Hardware command mirror failed with HTTP ${response.status}.`);
+      }
+    })
+    .catch((error: unknown) => console.error('Hardware command mirror failed:', error));
 
   // 2. Wake dormant Firebase RTDB socket & persist via BOTH fast direct REST PATCH + SDK in parallel
   if (auth.currentUser) {
@@ -2946,18 +3080,39 @@ export async function dispatchHardwareRingCommand(
       ? toSchoolBridgeKey(cachedMeta.schoolName)
       : null;
 
-    const schoolKey = syncSchoolKey ?? (await resolveSchoolKeyForBridge(schoolId, input.schoolName));
-    const resolvedSchoolName = input.schoolName || cachedMeta?.schoolName || schoolKey || 'School';
+    const schoolKey = syncSchoolKey;
+    const resolvedSchoolName = input.schoolName || cachedMeta?.schoolName || 'School';
 
-    const bridgeChecks: Promise<boolean>[] = [];
-    const fallbackChecks: Promise<boolean>[] = [
-      update(ref(rtdb, `schools/${schoolId}/hardware`), {
+    const feedChecks: Promise<boolean>[] = [
+      update(ref(rtdb, `hardwareFeeds/${input.deviceKey}/live`), {
+        schoolId,
+        schoolName: resolvedSchoolName,
+        schoolKey,
+        enabled: true,
         command,
-        lastSyncedAtMs: now,
+        updatedAtMs: now,
       })
         .then(() => true)
-        .catch(() => false),
+        .catch((error: unknown) => {
+          console.error('Hardware command feed update failed:', error);
+          return false;
+        }),
+      patchRtdbRest(`hardwareFeeds/${input.deviceKey}/live`, {
+        schoolId,
+        schoolName: resolvedSchoolName,
+        schoolKey,
+        enabled: true,
+        command,
+        updatedAtMs: now,
+      }).catch((error: unknown) => {
+        console.error('Hardware command REST feed update failed:', error);
+        return false;
+      }),
     ];
+    void update(ref(rtdb, `schools/${schoolId}/hardware`), {
+      command,
+      lastSyncedAtMs: now,
+    }).catch((error: unknown) => console.error('School hardware command mirror failed:', error));
 
     if (schoolKey) {
       const livePayload = {
@@ -2968,56 +3123,42 @@ export async function dispatchHardwareRingCommand(
         command,
         updatedAtMs: now,
       };
-      // Direct HTTPS PATCH bypasses idle WebSocket reconnection latency on initial start
-      bridgeChecks.push(
-        patchRtdbRest(`esp32Bridge/schools/${schoolKey}/live`, livePayload)
+      void patchRtdbRest(`esp32Bridge/schools/${schoolKey}/live`, livePayload).catch(
+        (error: unknown) => console.error('Legacy hardware command mirror failed:', error)
       );
-      bridgeChecks.push(
-        update(ref(rtdb, `esp32Bridge/schools/${schoolKey}/live`), livePayload)
-          .then(() => true)
-          .catch(() => false)
+      void update(ref(rtdb, `esp32Bridge/schools/${schoolKey}/live`), livePayload).catch(
+        (error: unknown) => console.error('Legacy hardware command mirror failed:', error)
       );
     }
 
     if (input.deviceKey) {
-      void patchRtdbRest(`hardwareFeeds/${input.deviceKey}`, { command }).catch(() => false);
-      void set(ref(rtdb, `hardwareFeeds/${input.deviceKey}/command`), command).catch(() => {});
+      void patchRtdbRest(`hardwareFeeds/${input.deviceKey}`, { command }).catch(
+        (error: unknown) => console.error('Hardware command mirror REST write failed:', error)
+      );
+      void set(ref(rtdb, `hardwareFeeds/${input.deviceKey}/command`), command).catch(
+        (error: unknown) => console.error('Hardware command mirror SDK write failed:', error)
+      );
     }
 
-    const activeChecks = bridgeChecks.length > 0 ? bridgeChecks : fallbackChecks;
-    if (bridgeChecks.length > 0) {
-      void Promise.all(fallbackChecks);
-    }
-
-    // Resolve immediately as soon as any primary bridge write succeeds, or wait up to 4s if both fail
-    const delivered = await new Promise<boolean>((resolve) => {
-      let settled = 0;
-      let resolved = false;
-      activeChecks.forEach((p) => {
-        p.then((ok) => {
-          settled += 1;
-          if (!resolved && (ok || settled === activeChecks.length)) {
-            resolved = true;
-            resolve(ok);
-          }
-        }).catch(() => {
-          settled += 1;
-          if (!resolved && settled === activeChecks.length) {
-            resolved = true;
+    const feedDelivery = new Promise<boolean>((resolve) => {
+      let remaining = feedChecks.length;
+      feedChecks.forEach((check) => {
+        check.then((ok) => {
+          if (ok) {
+            resolve(true);
+          } else if (--remaining === 0) {
             resolve(false);
           }
         });
       });
-      window.setTimeout(() => {
-        if (!resolved) {
-          resolved = true;
-          resolve(false);
-        }
-      }, 4000);
     });
+    const feedDelivered = await Promise.race([
+      feedDelivery,
+      new Promise<boolean>((resolve) => window.setTimeout(() => resolve(false), 4000)),
+    ]);
 
-    if (!delivered) {
-      throw new Error('Could not reach Firebase RTDB to deliver bell command. Check internet connection.');
+    if (!feedDelivered) {
+      throw new Error('Could not queue the bell command in the hardware feed. Check the connection and device key.');
     }
 
     // Record lastPushMs on linked ESP32 devices asynchronously using fast REST read
@@ -3071,6 +3212,26 @@ export async function dispatchHardwareRingCommand(
           .catch(() => {});
       }, cleanupDelayMs);
     }
+    if (input.deviceKey.length >= 30) {
+      const cleanupDelayMs = (Math.max(durationSec, 5) + 15) * 1000;
+      window.setTimeout(() => {
+        if (!auth.currentUser) return;
+        const clearMatchingCommand = (commandPath: string) =>
+          fastRtdbGet<string>(`${commandPath}/commandId`, { timeoutMs: 3000 })
+            .then((snap) => {
+              if (!snap.exists || snap.val !== command.commandId) return;
+              return Promise.all([
+                patchRtdbRest(commandPath, { ringNow: false }),
+                update(ref(rtdb, commandPath), { ringNow: false }),
+              ]);
+            })
+            .catch((error: unknown) =>
+              console.error('Hardware command feed cleanup failed:', error)
+            );
+        void clearMatchingCommand(`hardwareFeeds/${input.deviceKey}/live/command`);
+        void clearMatchingCommand(`hardwareFeeds/${input.deviceKey}/command`);
+      }, cleanupDelayMs);
+    }
   }
 
   return command;
@@ -3093,10 +3254,15 @@ export async function stopHardwareRingCommand(
     expiresAtMs: now,
   };
 
-  fetch(`/api/hardware/${encodeURIComponent(schoolId)}/stop`, {
+  const apiStop = authenticatedApiFetch(`/api/hardware/${encodeURIComponent(schoolId)}/stop`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-  }).catch(() => {});
+  })
+    .then((response) => response.ok)
+    .catch((error: unknown) => {
+      console.error('Hardware stop API request failed:', error);
+      return false;
+    });
 
   if (auth.currentUser) {
     try {
@@ -3112,22 +3278,66 @@ export async function stopHardwareRingCommand(
       : null;
     const schoolKey = syncSchoolKey ?? (await resolveSchoolKeyForBridge(schoolId, schoolName));
 
-    const writes: Promise<unknown>[] = [
+    const writes: Promise<boolean>[] = [
       update(ref(rtdb, `schools/${schoolId}/hardware`), {
         command: stopCommand,
-      }).catch(() => {}),
+      })
+        .then(() => true)
+        .catch(() => false),
     ];
+    const feedWrites: Promise<boolean>[] = [];
     if (schoolKey) {
       const stopLive = { command: stopCommand, updatedAtMs: now };
-      writes.push(patchRtdbRest(`esp32Bridge/schools/${schoolKey}/live`, stopLive));
-      writes.push(update(ref(rtdb, `esp32Bridge/schools/${schoolKey}/live`), stopLive).catch(() => {}));
+      writes.push(
+        patchRtdbRest(`esp32Bridge/schools/${schoolKey}/live`, stopLive).catch(() => false),
+        update(ref(rtdb, `esp32Bridge/schools/${schoolKey}/live`), stopLive)
+          .then(() => true)
+          .catch(() => false)
+      );
     }
     if (deviceKey) {
-      writes.push(patchRtdbRest(`hardwareFeeds/${deviceKey}`, { command: stopCommand }).catch(() => false));
-      writes.push(set(ref(rtdb, `hardwareFeeds/${deviceKey}/command`), stopCommand).catch(() => {}));
+      const feedLive = { command: stopCommand, updatedAtMs: now };
+      feedWrites.push(
+        patchRtdbRest(`hardwareFeeds/${deviceKey}/live`, feedLive).catch(() => false),
+        update(ref(rtdb, `hardwareFeeds/${deviceKey}/live`), feedLive)
+          .then(() => true)
+          .catch(() => false)
+      );
     }
-    await Promise.all(writes);
+    const [apiStopOk] = await Promise.all([apiStop, ...writes]);
+    const feedWriteResults = await Promise.all(feedWrites);
+    if (deviceKey && !feedWriteResults.some(Boolean)) {
+      throw new Error('The stop command could not be written to the hardware feed.');
+    }
+    if (!deviceKey && !apiStopOk) {
+      throw new Error('The stop command could not be delivered to the hardware bridge.');
+    }
+  } else {
+    const apiStopOk = await apiStop;
+    if (!apiStopOk) throw new Error('The stop command could not be delivered to the hardware bridge.');
   }
+}
+
+export async function waitForHardwareCommandAcknowledgement(
+  deviceKey: string,
+  commandId: string,
+  timeoutMs = 20_000
+): Promise<boolean> {
+  if (deviceKey.length < 30 || !commandId) return false;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const snapshot = await fastRtdbGet<{ lastAckCommandId?: unknown }>(
+        `hardwareFeeds/${deviceKey}/status`,
+        { timeoutMs: 2500 }
+      );
+      if (snapshot.val?.lastAckCommandId === commandId) return true;
+    } catch (error) {
+      console.error('Hardware command acknowledgement lookup failed:', error);
+    }
+    await new Promise((resolve) => window.setTimeout(resolve, 1000));
+  }
+  return false;
 }
 
 export async function fetchLiveHardwareStatus(schoolId: string): Promise<{
@@ -3136,7 +3346,7 @@ export async function fetchLiveHardwareStatus(schoolId: string): Promise<{
   lastSyncedAtMs: number | null;
 }> {
   try {
-    const res = await fetch(`/api/hardware/${encodeURIComponent(schoolId)}/status`);
+    const res = await authenticatedApiFetch(`/api/hardware/${encodeURIComponent(schoolId)}/status`);
     if (res.ok) {
       const data = (await res.json()) as {
         status?: HardwareStatus;
@@ -3144,7 +3354,7 @@ export async function fetchLiveHardwareStatus(schoolId: string): Promise<{
         lastSyncedAtMs?: number | null;
       };
       return {
-        status: data.status || { online: false, lastHeartbeatMs: null, relayState: 'IDLE' },
+        status: data.status || { online: false, lastHeartbeatMs: null, relayState: 'UNKNOWN' },
         command: data.command ?? null,
         lastSyncedAtMs: data.lastSyncedAtMs ?? null,
       };
@@ -3153,7 +3363,7 @@ export async function fetchLiveHardwareStatus(schoolId: string): Promise<{
     // Ignore transient status fetch errors
   }
   return {
-    status: { online: false, lastHeartbeatMs: null, relayState: 'IDLE' },
+    status: { online: false, lastHeartbeatMs: null, relayState: 'UNKNOWN' },
     command: null,
     lastSyncedAtMs: null,
   };
@@ -3193,7 +3403,7 @@ export async function listEsp32Devices(schoolId?: string): Promise<Esp32Device[]
   // 1. Load Express Bridge devices
   try {
     const queryStr = schoolId ? `?schoolId=${encodeURIComponent(schoolId)}` : '';
-    const res = await fetch(`/api/devices${queryStr}`);
+    const res = await authenticatedApiFetch(`/api/devices${queryStr}`);
     if (res.ok) {
       const data = (await res.json()) as { devices?: Esp32Device[] };
       if (Array.isArray(data.devices)) {
@@ -3402,6 +3612,35 @@ export function isEsp32DeviceOnline(
   );
 }
 
+function normalizeFeedDeviceStatus(
+  status: Record<string, unknown> | null | undefined,
+  fallbackSerial?: string
+): SchoolEsp32LiveStatus {
+  const lastSeenMs = typeof status?.lastSeenMs === 'number' ? status.lastSeenMs : null;
+  const chipId = typeof status?.chipId === 'string' ? status.chipId : undefined;
+  return {
+    linked: true,
+    online: isEsp32DeviceOnline(lastSeenMs),
+    serialNumber:
+      typeof status?.serialNumber === 'string' ? status.serialNumber : fallbackSerial || undefined,
+    ...(chipId ? { chipId: chipId.toLowerCase() } : {}),
+    lastSeenMs,
+    ...(typeof status?.firmwareVersion === 'string'
+      ? { firmwareVersion: status.firmwareVersion }
+      : {}),
+    ...(typeof status?.hardwareManualMode === 'boolean'
+      ? { hardwareManualMode: status.hardwareManualMode }
+      : {}),
+    ...(typeof status?.keypadLocked === 'boolean' ? { keypadLocked: status.keypadLocked } : {}),
+    ...(typeof status?.hwModeActionId === 'string' && status.hwModeActionId
+      ? { hwModeActionId: status.hwModeActionId }
+      : {}),
+    ...(typeof status?.hwModeChangedAtMs === 'number'
+      ? { hwModeChangedAtMs: status.hwModeChangedAtMs }
+      : {}),
+  };
+}
+
 export function subscribeRealtimeConnection(onChange: (connected: boolean) => void): () => void {
   try {
     const connectedRef = ref(rtdb, '.info/connected');
@@ -3474,6 +3713,21 @@ export async function fetchSchoolEsp32LiveStatus(
 
   let chipId = school.hardware?.connectedChipId?.trim().toLowerCase() || '';
   let serialNumber = school.hardware?.connectedSerial?.trim() || '';
+  const deviceKey = school.hardware?.config?.deviceKey || '';
+
+  if (deviceKey.length >= 30) {
+    try {
+      const feedStatus = await fastRtdbGet<Record<string, unknown>>(
+        `hardwareFeeds/${deviceKey}/status`,
+        { timeoutMs: 2500 }
+      );
+      if (feedStatus.exists && feedStatus.val) {
+        return normalizeFeedDeviceStatus(feedStatus.val, serialNumber);
+      }
+    } catch (error) {
+      console.error('Hardware feed status lookup failed:', error);
+    }
+  }
 
   if (!chipId && school.schoolName) {
     try {
@@ -3533,7 +3787,7 @@ export async function fetchSchoolEsp32LiveStatus(
   }
 
   try {
-    const res = await fetch(`/api/devices?schoolId=${encodeURIComponent(school.id)}`, {
+    const res = await authenticatedApiFetch(`/api/devices?schoolId=${encodeURIComponent(school.id)}`, {
       cache: 'no-store',
     });
     if (res.ok) {
@@ -3635,8 +3889,39 @@ export function subscribeSchoolEsp32LiveStatus(
   let active = true;
   let unsubDevice: (() => void) | null = null;
   let unsubBridgeLive: (() => void) | null = null;
+  let unsubHardwareFeed: (() => void) | null = null;
   let currentChipId = school.hardware?.connectedChipId?.trim().toLowerCase() || '';
   let fallbackSerial = school.hardware?.connectedSerial?.trim() || '';
+  const deviceKey = school.hardware?.config?.deviceKey || '';
+
+  if (deviceKey.length >= 30) {
+    try {
+      unsubHardwareFeed = onValue(
+        ref(rtdb, `hardwareFeeds/${deviceKey}/status`),
+        (snap) => {
+          if (!active) return;
+          if (!snap.exists()) {
+            onChange({
+              linked: true,
+              online: false,
+              serialNumber: fallbackSerial || undefined,
+              lastSeenMs: null,
+            });
+            return;
+          }
+          onChange(
+            normalizeFeedDeviceStatus(
+              snap.val() as Record<string, unknown>,
+              fallbackSerial
+            )
+          );
+        },
+        (error) => console.error('Hardware feed status listener failed:', error)
+      );
+    } catch (error) {
+      console.error('Unable to subscribe to hardware feed status:', error);
+    }
+  }
 
   const attachDeviceListener = (chipId: string) => {
     if (!active || !chipId || chipId.length < 4) return;
@@ -3718,6 +4003,7 @@ export function subscribeSchoolEsp32LiveStatus(
     active = false;
     if (unsubDevice) unsubDevice();
     if (unsubBridgeLive) unsubBridgeLive();
+    if (unsubHardwareFeed) unsubHardwareFeed();
   };
 }
 
@@ -3743,7 +4029,7 @@ export async function registerEsp32Device(input: {
 
   let registeredDevice: Esp32Device | null = null;
   try {
-    const res = await fetch('/api/devices', {
+    const res = await authenticatedApiFetch('/api/devices', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -3842,7 +4128,7 @@ export async function assignEsp32DeviceToSchool(
 ): Promise<Esp32Device> {
   let device: Esp32Device | null = null;
   try {
-    const res = await fetch(`/api/devices/${encodeURIComponent(deviceId)}/assign`, {
+    const res = await authenticatedApiFetch(`/api/devices/${encodeURIComponent(deviceId)}/assign`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -3914,7 +4200,7 @@ export async function assignEsp32DeviceToSchool(
 export async function unassignEsp32Device(deviceId: string): Promise<Esp32Device> {
   let device: Esp32Device | null = null;
   try {
-    const res = await fetch(`/api/devices/${encodeURIComponent(deviceId)}/unassign`, {
+    const res = await authenticatedApiFetch(`/api/devices/${encodeURIComponent(deviceId)}/unassign`, {
       method: 'POST',
     });
     const data = (await res.json()) as { ok?: boolean; device?: Esp32Device; error?: string };
@@ -3990,7 +4276,7 @@ export async function syncSchoolsRegistryToBridge(schools: SchoolConfig[]): Prom
   }
 
   try {
-    const res = await fetch('/api/schools/registry', {
+    const res = await authenticatedApiFetch('/api/schools/registry', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -4011,7 +4297,7 @@ export async function syncSchoolsRegistryToBridge(schools: SchoolConfig[]): Prom
 }
 
 export async function deleteEsp32Device(deviceId: string): Promise<void> {
-  const res = await fetch(`/api/devices/${encodeURIComponent(deviceId)}`, {
+  const res = await authenticatedApiFetch(`/api/devices/${encodeURIComponent(deviceId)}`, {
     method: 'DELETE',
   }).catch(() => null);
   const chipId = deviceId.replace(/^dev-/, '');
@@ -4122,6 +4408,10 @@ export async function updateSchoolKeypadSecurity(
     ? school.hardware
     : await ensureSchoolHardwareInitialized(school);
   const currentConfig = hw.config;
+  const deviceKey = currentConfig.deviceKey;
+  if (deviceKey.length < 30) {
+    throw new Error('A valid hardware device key is required to update keypad security.');
+  }
   const schoolKey = toSchoolBridgeKey(school.schoolName);
   const autoLockSec = Math.max(15, Math.min(600, Math.round(Number(input.keypadAutoLockSec || 45))));
   const cleanPin = (input.newPin || '').trim();
@@ -4170,6 +4460,7 @@ export async function updateSchoolKeypadSecurity(
     await Promise.all([
       patchRtdbRest(`esp32Bridge/schools/${schoolKey}/live`, bridgeLivePatch),
       update(ref(rtdb, `esp32Bridge/schools/${schoolKey}/live`), bridgeLivePatch),
+      update(ref(rtdb, `hardwareFeeds/${deviceKey}/live`), bridgeLivePatch),
     ]);
     return nextConfig;
   } catch (error) {
@@ -4189,10 +4480,14 @@ export async function unlockSchoolHardwareButtons(
   }
 
   const currentConfig = school.hardware?.config;
+  const deviceKey = currentConfig?.deviceKey || '';
   if (!currentConfig?.keypadPinHash || currentConfig.keypadPinHash.length !== 64) {
     throw new Error(
       'No hardware password has been saved yet. Set a password in the first box first.'
     );
+  }
+  if (deviceKey.length < 30) {
+    throw new Error('A valid hardware device key is required to unlock the keypad.');
   }
 
   const schoolKey = toSchoolBridgeKey(school.schoolName);
@@ -4222,6 +4517,7 @@ export async function unlockSchoolHardwareButtons(
     await Promise.all([
       patchRtdbRest(`esp32Bridge/schools/${schoolKey}/live`, bridgeLivePatch),
       update(ref(rtdb, `esp32Bridge/schools/${schoolKey}/live`), bridgeLivePatch),
+      update(ref(rtdb, `hardwareFeeds/${deviceKey}/live`), bridgeLivePatch),
     ]);
     return { actionId, unlockUntilMs: now + autoLockSec * 1000 };
   } catch (error) {
@@ -4233,6 +4529,10 @@ export async function lockSchoolHardwareButtons(school: SchoolConfig): Promise<s
   await requireAuthenticatedUser();
   await assertSchoolUnlockedForMutation(school.id);
   const schoolKey = toSchoolBridgeKey(school.schoolName);
+  const deviceKey = school.hardware?.config?.deviceKey || '';
+  if (deviceKey.length < 30) {
+    throw new Error('A valid hardware device key is required to lock the keypad.');
+  }
   const now = Date.now();
   const actionId = `lock-${now}`;
   const bridgeLivePatch: Record<string, unknown> = {
@@ -4249,6 +4549,7 @@ export async function lockSchoolHardwareButtons(school: SchoolConfig): Promise<s
     await Promise.all([
       patchRtdbRest(`esp32Bridge/schools/${schoolKey}/live`, bridgeLivePatch),
       update(ref(rtdb, `esp32Bridge/schools/${schoolKey}/live`), bridgeLivePatch),
+      update(ref(rtdb, `hardwareFeeds/${deviceKey}/live`), bridgeLivePatch),
     ]);
     return actionId;
   } catch (error) {

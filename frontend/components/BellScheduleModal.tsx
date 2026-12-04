@@ -136,8 +136,8 @@ export function BellScheduleModal({
       return;
     }
 
-    if (profile === 'Studying' && endTime <= time) {
-      setErrorMsg('End time must be after start time.');
+    if (profile === 'Studying' && endTime === time) {
+      setErrorMsg('End time must be different from start time.');
       return;
     }
 
@@ -169,7 +169,12 @@ export function BellScheduleModal({
         return;
       }
       const todayWeekday = weekdayFromDateISO(todayISO);
-      if (todayWeekday && days.includes(todayWeekday) && endTime <= nowHHMM) {
+      if (
+        todayWeekday &&
+        days.includes(todayWeekday) &&
+        endTime > time &&
+        endTime <= nowHHMM
+      ) {
         setErrorMsg(
           `This activity ends at ${endTime}, which has already passed today (${nowHHMM}). Choose a future time or another weekday.`
         );
@@ -398,6 +403,14 @@ export function BellScheduleModal({
           <p className="-mt-3 text-[11px] text-slate-500 dark:text-slate-400">
             Enter time in 24-hour format (HH:MM), for example 13:30.
           </p>
+          {profile === 'Studying' &&
+            TIME_PATTERN.test(time) &&
+            TIME_PATTERN.test(endTime) &&
+            endTime < time && (
+              <p className="-mt-2 text-[11px] text-blue-600 dark:text-blue-300">
+                This activity continues overnight and ends the following day.
+              </p>
+            )}
 
           {(() => {
             const nowHHMM = getCurrentLocalHHMM();
@@ -420,7 +433,12 @@ export function BellScheduleModal({
               }
               return null;
             }
-            if (profile === 'Studying' && TIME_PATTERN.test(endTime) && endTime <= nowHHMM) {
+            if (
+              profile === 'Studying' &&
+              TIME_PATTERN.test(endTime) &&
+              endTime > time &&
+              endTime <= nowHHMM
+            ) {
               return (
                 <p className="text-[11px] text-amber-700 dark:text-amber-300">
                   Note: {endTime} is already past today ({nowHHMM}) — it will not trigger today, and will ring on the next scheduled weekday.
