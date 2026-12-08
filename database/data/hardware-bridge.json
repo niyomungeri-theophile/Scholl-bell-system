@@ -12,7 +12,7 @@
       "relayPin": 2,
       "defaultDurationSec": 5,
       "timezoneOffsetMinutes": 120,
-      "updatedAtMs": 1796243478310,
+      "updatedAtMs": 1796284803131,
       "keypadLockEnabled": true,
       "keypadPinHash": "f9affbee446fdea521f41ee9e70a1f05f68988fe7d8debb5db05b39e73cdd58b",
       "keypadAutoLockSec": 60
@@ -354,20 +354,20 @@
       }
     ],
     "command": {
-      "commandId": "cmd-1796228917912-qcjv72",
+      "commandId": "cmd-1796284689392-q88ffo",
       "ringNow": true,
-      "title": "ESP32 Test Ring (BC-ESP-0610)",
+      "title": "Manual School Bell",
       "tone": "brass-bell",
       "durationSec": 5,
-      "triggerType": "Test",
-      "triggeredAtMs": 1796228917913,
-      "expiresAtMs": 1796228922913
+      "triggerType": "Manual",
+      "triggeredAtMs": 1796284689395,
+      "expiresAtMs": 1796284694395
     },
     "status": {
       "lastHeartbeatMs": null,
       "relayState": "IDLE"
     },
-    "lastSyncedAtMs": 1796243478310
+    "lastSyncedAtMs": 1796284803131
   },
   "school-kigali": {
     "schoolId": "school-kigali",
