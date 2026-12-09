@@ -150,7 +150,7 @@ export function HomePage({ activePage, user, language, onNavigate }: HomePagePro
       {/* PAGE 1: HOME (Photo-Only Hero + Filmstrip + 3 Centered Action Buttons) */}
       {activePage === 'home' && (
         <section className="w-full pb-8">
-          <div className="w-full h-[56vh] min-h-[380px] sm:h-[64vh] lg:h-[72vh] overflow-hidden bg-slate-900">
+          <div className="relative w-full h-[56vh] min-h-[380px] sm:h-[64vh] lg:h-[72vh] overflow-hidden bg-slate-900">
             <CampusImage
               src={activeCenterPhoto.imageSrc}
               alt={activeCenterPhoto.imageAlt}
@@ -158,6 +158,18 @@ export function HomePage({ activePage, user, language, onNavigate }: HomePagePro
               priority
               className="w-full h-full object-cover"
             />
+            <a
+              href="tel:+250787853990"
+              aria-label="Call ESHULI TV Online college at +250787853990"
+              className="absolute right-3 top-3 z-10 rounded-full transition-transform hover:scale-105 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 sm:right-6 sm:top-4"
+            >
+              <img
+                src="/eshuli-tv-logo.png"
+                alt="ESHULI TV Online college"
+                className="h-20 w-20 object-contain drop-shadow-lg sm:h-24 sm:w-24"
+                loading="eager"
+              />
+            </a>
           </div>
 
           {/* Bottom Horizontal School Photo Strip + 3 Centered Action Buttons */}
@@ -219,6 +231,7 @@ export function HomePage({ activePage, user, language, onNavigate }: HomePagePro
               </button>
             </div>
           </div>
+
         </section>
       )}
 

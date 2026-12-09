@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import { ConsolePage } from './components/ConsolePage';
 import { HomePage } from './components/HomePage';
 import { LoginPage } from './components/LoginPage';
+import { SystemLoader } from './components/SystemLoader';
 import { TopBar } from './components/TopBar';
 import { LanguageCode } from './data/translations';
 import { auth } from '../database/firebase';
@@ -71,6 +72,9 @@ export default function App() {
   };
 
   return (
+    !authReady ? (
+      <SystemLoader />
+    ) : (
     <div className="min-h-screen bg-[#F8F9FA] dark:bg-[#060B19] text-slate-900 dark:text-slate-100 transition-colors">
       <TopBar
         currentView={currentView}
@@ -97,11 +101,7 @@ export default function App() {
         </div>
       )}
 
-      {!authReady ? (
-        <div className="max-w-[1440px] mx-auto px-6 py-20 text-center text-sm text-slate-500 dark:text-slate-400">
-          Loading BellCraft School System...
-        </div>
-      ) : currentView === 'login' && !user ? (
+      {currentView === 'login' && !user ? (
         <LoginPage
           language={language}
           onNavigate={handleNavigate}
@@ -134,5 +134,6 @@ export default function App() {
         />
       )}
     </div>
+    )
   );
 }
