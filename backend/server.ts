@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import fs from 'node:fs/promises';
+import { networkInterfaces } from 'node:os';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,6 +10,12 @@ import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
 import { getDatabase } from 'firebase-admin/database';
 import type { RequestHandler, Response } from 'express';
 import { nextInquiryRateBucket } from './inquiryRateLimit.ts';
+import {
+  hashKeypadPin,
+  isValidKeypadPin,
+  matchesKeypadPinHash,
+  normalizeKeypadSchoolKey,
+} from './keypadPin.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -31,6 +38,30 @@ const RTDB_BASE_URL = (
   'https://schoolbellsystem-8c6fe-default-rtdb.firebaseio.com'
 ).replace(/\/+$/, '');
 const WEEKDAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
+
+function getPrivateLanIpv4(): string | undefined {
+  const addresses = Object.values(networkInterfaces())
+    .flatMap((entries) => entries ?? [])
+    .filter((entry) => entry.family === 'IPv4' && !entry.internal)
+    .map((entry) => entry.address)
+    .filter((address) => {
+      const octets = address.split('.').map(Number);
+      return (
+        octets.length === 4 &&
+        ((octets[0] === 10) ||
+          (octets[0] === 192 && octets[1] === 168) ||
+          (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31))
+      );
+    });
+
+  const rank = (address: string): number => {
+    if (address.startsWith('192.168.')) return 0;
+    if (address.startsWith('10.')) return 1;
+    return 2;
+  };
+  return addresses.sort((a, b) => rank(a) - rank(b))[0];
+}
+
 const firebaseAdminApp = initializeApp({
   credential: applicationDefault(),
   projectId: FIREBASE_PROJECT_ID,
@@ -172,11 +203,17 @@ interface StoredSchoolHardwareRecord {
     deviceKey: string;
     enabled: boolean;
     relayPin: number;
+    lampRelayPin?: number;
+    lampRelayActiveLow?: boolean;
+    lampControlEnabled?: boolean;
+    lampStartTime?: string;
+    lampEndTime?: string;
     defaultDurationSec: number;
     timezoneOffsetMinutes: number;
     updatedAtMs: number;
     keypadLockEnabled?: boolean;
     keypadPinHash?: string;
+    keypadPinLength?: number;
     keypadAutoLockSec?: number;
   };
   schedules?: SyncedScheduleSlot[];
@@ -980,18 +1017,194 @@ async function startServer() {
       updates[field] = value;
     }
 
+    const chipId = typeof body.chipId === 'string' ? body.chipId.trim().toLowerCase() : '';
+    if (body.chipId !== undefined && !/^[a-f0-9]{4,32}$/.test(chipId)) {
+      res.status(400).json({ ok: false, error: 'Invalid hardware status field: chipId.' });
+      return;
+    }
+    if (chipId) updates.chipId = chipId;
+
     if (body.lastAckCommandId !== undefined) updates.lastAckAtMs = nowMs;
     if (body.lastScheduleSyncMs !== undefined) updates.lastScheduleSyncMs = nowMs;
     if (body.hwModeChangedAtMs !== undefined) updates.hwModeChangedAtMs = nowMs;
 
     try {
-      await firebaseAdminDatabase
-        .ref(`hardwareFeeds/${record.config.deviceKey}/status`)
-        .update(updates);
+      const updatesByPath: Record<string, unknown> = {};
+      for (const [field, value] of Object.entries(updates)) {
+        updatesByPath[`hardwareFeeds/${record.config.deviceKey}/status/${field}`] = value;
+      }
+
+      if (chipId) {
+        const deviceId = `dev-${chipId.replace(/[^a-z0-9]/g, '')}`;
+        const mirroredFields = [
+          'chipId',
+          'firmwareVersion',
+          'relayPin',
+          'syncedActivityCount',
+          'syncedActivitiesSummary',
+          'lastScheduleSyncMs',
+          'nvsSaved',
+          'espClockStamp',
+          'espTimezoneOffsetMin',
+          'hardwareManualMode',
+          'keypadLocked',
+          'hwModeActionId',
+          'hwModeChangedAtMs',
+        ];
+        for (const field of mirroredFields) {
+          if (updates[field] === undefined) continue;
+          updatesByPath[`esp32Bridge/devices/${chipId}/${field}`] = updates[field];
+          updatesByPath[`devices/${deviceId}/${field}`] = updates[field];
+        }
+        updatesByPath[`esp32Bridge/devices/${chipId}/lastSeenMs`] = nowMs;
+        updatesByPath[`devices/${deviceId}/lastSeenMs`] = nowMs;
+        updatesByPath[`${DEVICES_DATA_PATH}/${deviceId}/lastSeenMs`] = nowMs;
+      }
+
+      await firebaseAdminDatabase.ref().update(updatesByPath);
       res.json({ ok: true, lastSeenMs: nowMs });
     } catch (error) {
       console.error(`Failed to update hardware status for ${record.schoolId}:`, error);
       res.status(503).json({ ok: false, error: 'Hardware status is temporarily unavailable.' });
+    }
+  });
+
+  app.post('/api/esp32/keypad/change-pin', requireDeviceHardwareKey, async (req, res) => {
+    if (!req.secure) {
+      res.status(426).json({ ok: false, error: 'HTTPS is required to change the keypad PIN.' });
+      return;
+    }
+
+    const record = (res.locals as { hardwareRecord: StoredSchoolHardwareRecord }).hardwareRecord;
+    const body = req.body as Record<string, unknown> | null;
+    const currentPin = typeof body?.currentPin === 'string' ? body.currentPin : '';
+    const newPin = typeof body?.newPin === 'string' ? body.newPin : '';
+    if (!isValidKeypadPin(currentPin) || !isValidKeypadPin(newPin)) {
+      res.status(400).json({ ok: false, error: 'Current and new PINs must each contain 4 to 8 digits.' });
+      return;
+    }
+    if (!/^[a-f\d]{64}$/i.test(record.config.keypadPinHash || '')) {
+      res.status(409).json({ ok: false, error: 'The hardware keypad PIN is not configured.' });
+      return;
+    }
+
+    const deviceRateKey = createHash('sha256').update(record.config.deviceKey).digest('hex');
+    try {
+      const rateLimit = await firebaseAdminDatabase
+        .ref(`serverRateLimits/keypadPinChanges/${deviceRateKey}`)
+        .transaction((current: unknown) => nextInquiryRateBucket(current, Date.now()));
+      if (!rateLimit.committed) {
+        res.status(429).json({ ok: false, error: 'Too many PIN change attempts. Try again later.' });
+        return;
+      }
+
+      const schoolKey = normalizeKeypadSchoolKey(record.schoolName);
+      const newPinHash = hashKeypadPin(newPin, schoolKey);
+      const recordRef = firebaseAdminDatabase.ref(HARDWARE_DATA_PATH).child(record.schoolId);
+      let denial: 'missing' | 'locked' | 'unconfigured' | 'invalid_pin' | null = null;
+      let previousPinHash = '';
+      let previousPinLength: number | undefined;
+      let previousKeypadUpdatedAtMs: number | undefined;
+      let previousUpdatedAtMs: number | undefined;
+      const nowMs = Date.now();
+      const saved = await recordRef.transaction((current: unknown) => {
+        if (!isRecord(current) || !isRecord(current.config)) {
+          denial = 'missing';
+          return undefined;
+        }
+        if (current.serviceLocked === true) {
+          denial = 'locked';
+          return undefined;
+        }
+        const config = current.config;
+        const storedHash =
+          typeof config.keypadPinHash === 'string' ? config.keypadPinHash.toLowerCase() : '';
+        if (!/^[a-f\d]{64}$/.test(storedHash)) {
+          denial = 'unconfigured';
+          return undefined;
+        }
+        if (!matchesKeypadPinHash(currentPin, schoolKey, storedHash)) {
+          denial = 'invalid_pin';
+          return undefined;
+        }
+        previousPinHash = storedHash;
+        previousPinLength =
+          typeof config.keypadPinLength === 'number' ? config.keypadPinLength : undefined;
+        previousKeypadUpdatedAtMs =
+          typeof config.keypadUpdatedAtMs === 'number' ? config.keypadUpdatedAtMs : undefined;
+        previousUpdatedAtMs = typeof config.updatedAtMs === 'number' ? config.updatedAtMs : undefined;
+        return {
+          ...current,
+          config: {
+            ...config,
+            keypadPinHash: newPinHash,
+            keypadPinLength: newPin.length,
+            keypadUpdatedAtMs: nowMs,
+            updatedAtMs: nowMs,
+          },
+        };
+      });
+
+      if (!saved.committed) {
+        const status = denial === 'locked' ? 403 : denial === 'invalid_pin' ? 401 : 409;
+        const error =
+          denial === 'locked'
+            ? 'The school hardware is locked.'
+            : denial === 'invalid_pin'
+              ? 'The current keypad PIN is incorrect.'
+              : denial === 'unconfigured'
+                ? 'The hardware keypad PIN is not configured.'
+                : denial === 'missing'
+                  ? 'School hardware is not configured.'
+                  : 'The keypad PIN changed concurrently. Try again.';
+        res.status(status).json({ ok: false, error });
+        return;
+      }
+
+      const mirrorUpdates: Record<string, unknown> = {
+        [`schools/${record.schoolId}/hardware/config/keypadPinHash`]: newPinHash,
+        [`schools/${record.schoolId}/hardware/config/keypadPinLength`]: newPin.length,
+        [`schools/${record.schoolId}/hardware/config/keypadUpdatedAtMs`]: nowMs,
+        [`schools/${record.schoolId}/hardware/config/updatedAtMs`]: nowMs,
+        [`schools/${record.schoolId}/hardware/lastSyncedAtMs`]: nowMs,
+        [`hardwareFeeds/${record.config.deviceKey}/live/keypadPinHash`]: newPinHash,
+        [`hardwareFeeds/${record.config.deviceKey}/live/keypadPinLength`]: newPin.length,
+        [`hardwareFeeds/${record.config.deviceKey}/live/keypadUpdatedAtMs`]: nowMs,
+        [`hardwareFeeds/${record.config.deviceKey}/live/updatedAtMs`]: nowMs,
+        [`esp32Bridge/schools/${schoolKey}/live/keypadPinHash`]: newPinHash,
+        [`esp32Bridge/schools/${schoolKey}/live/keypadPinLength`]: newPin.length,
+        [`esp32Bridge/schools/${schoolKey}/live/keypadUpdatedAtMs`]: nowMs,
+        [`esp32Bridge/schools/${schoolKey}/live/updatedAtMs`]: nowMs,
+      };
+
+      try {
+        await firebaseAdminDatabase.ref().update(mirrorUpdates);
+      } catch (error) {
+        const rollback = await recordRef.transaction((current: unknown) => {
+          if (!isRecord(current) || !isRecord(current.config)) return undefined;
+          if (current.config.keypadPinHash !== newPinHash) return undefined;
+          const config: Record<string, unknown> = {
+            ...current.config,
+            keypadPinHash: previousPinHash,
+          };
+          if (previousPinLength === undefined) delete config.keypadPinLength;
+          else config.keypadPinLength = previousPinLength;
+          if (previousKeypadUpdatedAtMs === undefined) delete config.keypadUpdatedAtMs;
+          else config.keypadUpdatedAtMs = previousKeypadUpdatedAtMs;
+          if (previousUpdatedAtMs === undefined) delete config.updatedAtMs;
+          else config.updatedAtMs = previousUpdatedAtMs;
+          return { ...current, config };
+        });
+        if (!rollback.committed) {
+          console.error(`Failed to roll back keypad PIN update for ${record.schoolId}.`);
+        }
+        throw error;
+      }
+
+      res.json({ ok: true });
+    } catch (error) {
+      console.error(`Failed to update keypad PIN for ${record.schoolId}:`, error);
+      res.status(503).json({ ok: false, error: 'The keypad PIN could not be updated.' });
     }
   });
 
@@ -1323,6 +1536,28 @@ async function startServer() {
         0,
         Math.min(48, Number(body.config?.relayPin ?? existing?.config.relayPin ?? 2))
       ),
+      lampRelayPin: Math.max(
+        0,
+        Math.min(48, Number(body.config?.lampRelayPin ?? existing?.config.lampRelayPin ?? 18))
+      ),
+      lampRelayActiveLow:
+        typeof body.config?.lampRelayActiveLow === 'boolean'
+          ? body.config.lampRelayActiveLow
+          : existing?.config.lampRelayActiveLow ?? true,
+      lampControlEnabled:
+        typeof body.config?.lampControlEnabled === 'boolean'
+          ? body.config.lampControlEnabled
+          : existing?.config.lampControlEnabled ?? true,
+      lampStartTime:
+        typeof body.config?.lampStartTime === 'string' &&
+        /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(body.config.lampStartTime)
+          ? body.config.lampStartTime
+          : existing?.config.lampStartTime ?? '08:00',
+      lampEndTime:
+        typeof body.config?.lampEndTime === 'string' &&
+        /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(body.config.lampEndTime)
+          ? body.config.lampEndTime
+          : existing?.config.lampEndTime ?? '06:00',
       defaultDurationSec: Math.max(
         1,
         Math.min(
@@ -1416,6 +1651,18 @@ async function startServer() {
         res.status(503).json({ ok: false, error: 'Hardware sync could not be saved.' });
         return;
       }
+      await firebaseAdminDatabase
+        .ref('lampSettings')
+        .child(schoolId)
+        .update({
+          lampControlEnabled: nextConfig.lampControlEnabled,
+          lampRelayPin: nextConfig.lampRelayPin,
+          lampRelayActiveLow: nextConfig.lampRelayActiveLow,
+          lampStartTime: nextConfig.lampStartTime,
+          lampEndTime: nextConfig.lampEndTime,
+          timezoneOffsetMinutes: nextConfig.timezoneOffsetMinutes,
+          updatedAtMs: nowMs,
+        });
       res.json({
         ok: true,
         schoolId,
@@ -1780,6 +2027,32 @@ async function startServer() {
       console.error('Hardware status feed lookup failed:', error);
       res.status(503).json({ ok: false, error: 'Hardware status is temporarily unavailable.' });
     }
+  });
+
+  app.get('/api/esp32/server-url', (req, res) => {
+    const hostname = req.hostname.toLowerCase();
+    const isLoopbackHost =
+      hostname === 'localhost' ||
+      hostname.endsWith('.localhost') ||
+      hostname === '127.0.0.1' ||
+      hostname === '0.0.0.0' ||
+      hostname === '::1' ||
+      hostname === '[::1]';
+
+    if (!isLoopbackHost) {
+      res.json({ url: `${req.protocol}://${req.get('host')}` });
+      return;
+    }
+
+    const lanIpv4 = getPrivateLanIpv4();
+    if (!lanIpv4) {
+      res.status(503).json({
+        ok: false,
+        error: 'No private LAN IPv4 address is available for the ESP32.',
+      });
+      return;
+    }
+    res.json({ url: `http://${lanIpv4}:${PORT}` });
   });
 
   setInterval(() => {

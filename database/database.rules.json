@@ -14,11 +14,23 @@
         ".write": "auth != null && ((auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com') || ((root.child('users').child(auth.uid).child('schoolId').val() === $schoolId || data.child('ownerId').val() === auth.uid) && newData.exists()))"
       }
     },
-    "schedules": {
+    "lampSettings": {
       "$schoolId": {
         ".read": "auth != null && (root.child('users').child(auth.uid).child('schoolId').val() === $schoolId || root.child('schools').child($schoolId).child('ownerId').val() === auth.uid || (auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'))",
         ".write": "auth != null && (root.child('users').child(auth.uid).child('schoolId').val() === $schoolId || root.child('schools').child($schoolId).child('ownerId').val() === auth.uid || (auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'))",
-        ".validate": "newData.numChildren() <= 60"
+        ".validate": "newData.hasChildren(['lampControlEnabled', 'lampRelayPin', 'lampRelayActiveLow', 'lampStartTime', 'lampEndTime', 'updatedAtMs'])",
+        "lampControlEnabled": { ".validate": "newData.isBoolean()" },
+        "lampRelayPin": { ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 39" },
+        "lampRelayActiveLow": { ".validate": "newData.isBoolean()" },
+        "lampStartTime": { ".validate": "newData.isString() && newData.val().matches(/^([01][0-9]|2[0-3]):[0-5][0-9]$/)" },
+        "lampEndTime": { ".validate": "newData.isString() && newData.val().matches(/^([01][0-9]|2[0-3]):[0-5][0-9]$/)" },
+        "updatedAtMs": { ".validate": "newData.isNumber()" }
+      }
+    },
+    "schedules": {
+      "$schoolId": {
+        ".read": "auth != null && (root.child('users').child(auth.uid).child('schoolId').val() === $schoolId || root.child('schools').child($schoolId).child('ownerId').val() === auth.uid || (auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'))",
+        ".write": "auth != null && (root.child('users').child(auth.uid).child('schoolId').val() === $schoolId || root.child('schools').child($schoolId).child('ownerId').val() === auth.uid || (auth.token.email_verified === true && auth.token.email === 'niyomungeritheophile02@gmail.com'))"
       }
     },
     "zones": {

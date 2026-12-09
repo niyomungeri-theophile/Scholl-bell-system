@@ -16,6 +16,7 @@ import {
   HardDrive,
   KeyRound,
   LayoutDashboard,
+  Lightbulb,
   Link2,
   Lock,
   Mail,
@@ -31,6 +32,8 @@ import {
   Search,
   Settings,
   ShieldCheck,
+  Sparkles,
+  Star,
   Square,
   Trash2,
   Unlink,
@@ -42,6 +45,7 @@ import {
 } from 'lucide-react';
 import { FormEvent, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LanguageCode } from '../data/translations';
+import { getScheduledLampState } from '../utils/lampSchedule';
 import { auth, REALTIME_DB_URL } from '../../database/firebase';
 import databaseRules from '../../database/database.rules.json';
 import {
@@ -78,6 +82,7 @@ import {
   listSchools,
   lockSchoolHardwareButtons,
   registerEsp32Device,
+  saveSchoolHardwareConfig,
   SchoolEsp32LiveStatus,
   sendAdminVerificationEmail,
   sendSchoolUserPasswordReset,
@@ -146,6 +151,19 @@ type ConsoleTab =
   | 'users'
   | 'notices'
   | 'settings';
+
+function isReachableFirmwareBackendUrl(value: string): boolean {
+  try {
+    const url = new URL(value.trim());
+    const hostname = url.hostname.toLowerCase();
+    return (
+      (url.protocol === 'http:' || url.protocol === 'https:') &&
+      !['localhost', '127.0.0.1', '0.0.0.0', '[::1]'].includes(hostname)
+    );
+  } catch {
+    return false;
+  }
+}
 
 const DASHBOARD_COPY: Record<
   LanguageCode,
@@ -552,8 +570,14 @@ export function ConsolePage({
   const [addingDevice, setAddingDevice] = useState(false);
   const [firmwareModalOpen, setFirmwareModalOpen] = useState(false);
   const [firmwareSchoolId, setFirmwareSchoolId] = useState('');
+  const [firmwareBackendUrl, setFirmwareBackendUrl] = useState('');
   const [firmwareRelayPin, setFirmwareRelayPin] = useState(2);
   const [firmwareRelayActiveLow, setFirmwareRelayActiveLow] = useState(true);
+  const [firmwareLampEnabled, setFirmwareLampEnabled] = useState(true);
+  const [firmwareLampRelayPin, setFirmwareLampRelayPin] = useState(18);
+  const [firmwareLampStartTime, setFirmwareLampStartTime] = useState('08:00');
+  const [firmwareLampEndTime, setFirmwareLampEndTime] = useState('06:00');
+  const [savingFirmwareLampSettings, setSavingFirmwareLampSettings] = useState(false);
   const [firmwareWifiNetworks, setFirmwareWifiNetworks] = useState<
     Array<{ ssid: string; pass: string }>
   >([{ ssid: '', pass: '' }]);
@@ -918,6 +942,10 @@ export function ConsolePage({
       auto: schoolConfig.autoRingEnabled,
       hwEnabled: hwCfg?.enabled ?? true,
       relayPin: hwCfg?.relayPin ?? 2,
+      lampRelayPin: hwCfg?.lampRelayPin ?? 18,
+      lampControlEnabled: hwCfg?.lampControlEnabled ?? true,
+      lampStartTime: hwCfg?.lampStartTime ?? '08:00',
+      lampEndTime: hwCfg?.lampEndTime ?? '06:00',
       tzOffset,
       schedules: schedules.map((s) => [
         s.id,
@@ -939,15 +967,61 @@ export function ConsolePage({
 
     let active = true;
     syncedLinkedSchoolsRef.current.add(schoolConfig.id);
-    void syncHardwareScheduleSnapshot(schoolConfig, schedules).then((res) => {
-      if (active) {
-        setLastDbSyncState({ ok: res.dbSynced, atMs: res.updatedAtMs });
-      }
-    });
+    void syncHardwareScheduleSnapshot(schoolConfig, schedules)
+      .then((res) => {
+        if (active) {
+          setLastDbSyncState({ ok: res.dbSynced, atMs: res.updatedAtMs });
+          if (res.serverSyncError) setErrorBanner(res.serverSyncError);
+        }
+      })
+      .catch((error: unknown) => {
+        console.error('Hardware schedule initialization failed:', error);
+        if (active) {
+          setLastDbSyncState({ ok: false, atMs: Date.now() });
+          setErrorBanner(
+            error instanceof Error ? error.message : 'Hardware schedule initialization failed.'
+          );
+        }
+      });
     return () => {
       active = false;
     };
   }, [user, schoolConfig, schedules]);
+
+  useEffect(() => {
+    if (!firmwareModalOpen) return;
+    let active = true;
+
+    void fetch('/api/esp32/server-url', { cache: 'no-store' })
+      .then(async (response) => {
+        const result = (await response.json().catch(() => null)) as
+          | { url?: unknown; error?: unknown }
+          | null;
+        if (!response.ok || typeof result?.url !== 'string') {
+          const message =
+            typeof result?.error === 'string'
+              ? result.error
+              : `Unable to detect the BellCraft server address (HTTP ${response.status}).`;
+          throw new Error(message);
+        }
+        if (!isReachableFirmwareBackendUrl(result.url)) {
+          throw new Error('The detected BellCraft server address is not reachable by the ESP32.');
+        }
+        if (active) setFirmwareBackendUrl(result.url);
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setFirmwareBackendUrl('');
+          setErrorBanner(
+            error instanceof Error ? error.message : 'Unable to detect the BellCraft server address.'
+          );
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [firmwareModalOpen]);
 
   const refreshDevices = useCallback(async () => {
     if (!user || !mountedRef.current) return;
@@ -1838,6 +1912,21 @@ export function ConsolePage({
     };
   }, [activeSchoolLinkedDevices, schoolEsp32Live, isSystemOnline, statusClockMs]);
 
+  const hardwareConfig = schoolConfig?.hardware?.config;
+  const lampScheduledState =
+    user && activeEsp32Status.online
+      ? getScheduledLampState(
+          statusClockMs,
+          hardwareConfig?.lampStartTime ?? '08:00',
+          hardwareConfig?.lampEndTime ?? '06:00',
+          typeof hardwareConfig?.timezoneOffsetMinutes === 'number' &&
+          Number.isFinite(hardwareConfig.timezoneOffsetMinutes)
+            ? hardwareConfig.timezoneOffsetMinutes
+            : -new Date().getTimezoneOffset()
+        )
+      : null;
+  const lampIsOn = Boolean(hardwareConfig?.lampControlEnabled ?? true) && lampScheduledState === true;
+
   const unassignedDevicesCount = useMemo(
     () => devices.filter((d) => d.status === 'awaiting_assignment' || !d.schoolId).length,
     [devices]
@@ -2028,6 +2117,67 @@ export function ConsolePage({
     }
   };
 
+  const loadFirmwareLampSettings = (schoolId: string) => {
+    const config = schools.find((school) => school.id === schoolId)?.hardware?.config;
+    setFirmwareLampEnabled(config?.lampControlEnabled ?? true);
+    setFirmwareLampRelayPin(config?.lampRelayPin ?? 18);
+    setFirmwareLampStartTime(config?.lampStartTime ?? '08:00');
+    setFirmwareLampEndTime(config?.lampEndTime ?? '06:00');
+  };
+
+  const handleSaveFirmwareLampSettings = async () => {
+    const school = schools.find((item) => item.id === firmwareSchoolId);
+    if (!school) {
+      setErrorBanner('Select a target school before saving lamp settings.');
+      return;
+    }
+
+    setErrorBanner(null);
+    setSavingFirmwareLampSettings(true);
+    try {
+      const saved = await saveSchoolHardwareConfig(school.id, school.hardware?.config, {
+        lampControlEnabled: firmwareLampEnabled,
+        lampRelayPin: firmwareLampRelayPin,
+        lampStartTime: firmwareLampStartTime,
+        lampEndTime: firmwareLampEndTime,
+      });
+      const withSavedHardware = (item: SchoolConfig): SchoolConfig => ({
+        ...item,
+        hardware: item.hardware
+          ? {
+              ...item.hardware,
+              config: saved.config,
+              lastSyncedAtMs: saved.lastSyncedAtMs,
+            }
+          : saved,
+      });
+      setSchools((previous) =>
+        previous.map((item) =>
+          item.id === school.id ? withSavedHardware(item) : item
+        )
+      );
+      setSchoolConfig((previous) =>
+        previous?.id === school.id ? withSavedHardware(previous) : previous
+      );
+      const linked = linkedWorkspacesRef.current.get(school.id);
+      if (linked) {
+        linkedWorkspacesRef.current.set(school.id, {
+          ...linked,
+          school: withSavedHardware(linked.school),
+        });
+      }
+      setStatusNotice(
+        `Lamp settings saved to lampSettings/${school.id}. The ESP32 will store them in NVS on its next sync.`
+      );
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Unable to save lamp settings to Firebase.'
+      );
+    } finally {
+      setSavingFirmwareLampSettings(false);
+    }
+  };
+
   const handleRegisterEsp32Device = async (e: FormEvent) => {
     e.preventDefault();
     if (!isCompanyAdmin) return;
@@ -2174,7 +2324,9 @@ export function ConsolePage({
         );
       } else {
         setErrorBanner(
-          'Warning: Cloud RTDB schedule snapshot could not be confirmed. Check your internet connection and try again.'
+          res.serverSyncError
+            ? `Warning: ${res.serverSyncError}`
+            : 'Warning: Cloud RTDB schedule snapshot could not be confirmed. Check your internet connection and try again.'
         );
       }
     } catch (err) {
@@ -2536,7 +2688,7 @@ export function ConsolePage({
       }
       const result = await initializeRealtimeDatabaseTables();
       setStatusNotice(
-        `Realtime Database synced (${result.schoolCount} school${result.schoolCount === 1 ? '' : 's'}) at ${result.databaseUrl}`
+        `Realtime Database synced (${result.schoolCount} school${result.schoolCount === 1 ? '' : 's'}); lampSettings entries initialized at ${result.databaseUrl}`
       );
       await refreshWorkspace(selectedSchoolId);
     } catch (err) {
@@ -4507,6 +4659,63 @@ export function ConsolePage({
                         </span>
                       </>
                     )}
+                    {user && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span
+                          title={
+                            lampScheduledState === null
+                              ? 'Lamp status is unavailable while the ESP32 is offline.'
+                              : 'Scheduled lamp state based on configured hours; this is not live relay feedback.'
+                          }
+                          className={`inline-flex min-w-10 flex-col items-center justify-center gap-0.5 font-semibold leading-none ${
+                            lampScheduledState === null
+                              ? 'text-slate-500 dark:text-slate-400'
+                              : lampIsOn
+                              ? 'text-amber-400 dark:text-yellow-300'
+                              : 'text-amber-700 dark:text-amber-400'
+                          }`}
+                        >
+                          <span className="relative flex h-[168px] w-[168px] items-center justify-center">
+                            {lampIsOn && (
+                              <span
+                                aria-hidden="true"
+                                className="absolute inset-2 rounded-full bg-amber-300/30 blur-xl animate-pulse"
+                              />
+                            )}
+                            <Lightbulb
+                              aria-hidden="true"
+                              className={`h-[168px] w-[168px] ${
+                                lampIsOn
+                                  ? 'animate-pulse drop-shadow-[0_0_14px_rgba(250,204,21,0.95)]'
+                                  : ''
+                              }`}
+                            />
+                            {lampIsOn && (
+                              <>
+                                <Star
+                                  aria-hidden="true"
+                                  className="absolute left-1/2 top-[35px] h-12 w-12 -translate-x-1/2 fill-current text-yellow-200 drop-shadow-[0_0_8px_rgba(250,204,21,1)]"
+                                />
+                                <Sparkles
+                                  aria-hidden="true"
+                                  className="absolute -right-3 top-2 h-9 w-9 animate-pulse text-yellow-200"
+                                />
+                              </>
+                            )}
+                          </span>
+                          <span className="text-[10px]">
+                            {lampScheduledState === null
+                              ? language === 'rw'
+                                ? 'Itara —'
+                                : 'Lamp —'
+                              : lampIsOn
+                              ? 'ON'
+                              : 'OFF'}
+                          </span>
+                        </span>
+                      </>
+                    )}
                   </p>
                 </div>
               </div>
@@ -4962,7 +5171,10 @@ export function ConsolePage({
                 <button
                   type="button"
                   onClick={() => {
-                    setFirmwareSchoolId((prev) => prev || activeSchoolId || schools[0]?.id || '');
+                    const targetSchoolId =
+                      firmwareSchoolId || activeSchoolId || schools[0]?.id || '';
+                    setFirmwareSchoolId(targetSchoolId);
+                    loadFirmwareLampSettings(targetSchoolId);
                     setFirmwareModalOpen(true);
                   }}
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B1224] hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold transition-colors cursor-pointer"
@@ -7063,12 +7275,13 @@ export function ConsolePage({
             <div className="flex items-start justify-between gap-4 mb-4">
               <div>
                 <h3 className="font-display text-lg font-bold text-slate-900 dark:text-white">
-                  BellCraft ESP32 Firmware V2.36 — 2-Way Web/Button Mode Sync + Manual Cloud Ring + Lock
+                  BellCraft ESP32 Firmware V2.46 — Verified Keypad PIN Save
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                   Synchronizes Automatic/Manual mode 2-ways between Web Dashboard and physical Button 1,
                   includes Admin ON/OFF Billing Lock (LCD LOCKED), 4x4 Matrix Keypad security,
-                  strongest-RSSI multi-WiFi roaming, and EEPROM offline timetable.
+                  keypad A PIN change with current-PIN verification and A/# submit keys (HTTPS required),
+                  non-blocking Wi-Fi recovery with ten attempts per saved network, and EEPROM offline timetable.
                 </p>
               </div>
               <button
@@ -7153,8 +7366,9 @@ export function ConsolePage({
                   </div>
                   {!isBridgeReady && (
                     <p className="mt-2 text-[11px] text-amber-900 dark:text-amber-200 leading-relaxed">
-                      Generate firmware from the deployed BellCraft host, not localhost. Publish the
-                      restricted rules after reflashing every controller. The generated
+                      The ESP32 server address is detected automatically. For local development,
+                      the computer and ESP32 must share a network. Publish restricted rules after
+                      reflashing every controller. The generated
                       sketch embeds this school&apos;s device key and reads only its live/schedule
                       streams through the BellCraft API. Do not restore public reads on{' '}
                       <span className="font-mono">hardwareFeeds</span> or{' '}
@@ -7166,6 +7380,11 @@ export function ConsolePage({
             })()}
 
             <div className="grid grid-cols-1 sm:grid-cols-6 gap-3 mb-4">
+              <p className="sm:col-span-6 text-[11px] text-slate-500 dark:text-slate-400">
+                BellCraft server address is detected automatically. For local development, keep
+                the computer and ESP32 on the same Wi-Fi network and allow port 3000 through the
+                computer&apos;s firewall.
+              </p>
               <div className="sm:col-span-3">
                 <label
                   htmlFor="firmware-school-select"
@@ -7176,7 +7395,10 @@ export function ConsolePage({
                 <select
                   id="firmware-school-select"
                   value={firmwareSchoolId}
-                  onChange={(e) => setFirmwareSchoolId(e.target.value)}
+                  onChange={(e) => {
+                    setFirmwareSchoolId(e.target.value);
+                    loadFirmwareLampSettings(e.target.value);
+                  }}
                   className="w-full px-3.5 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060B19] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
                 >
                   {schools.map((s) => (
@@ -7223,6 +7445,86 @@ export function ConsolePage({
                   <option value="high">Active-HIGH (HIGH = ON)</option>
                 </select>
               </div>
+              <div>
+                <label
+                  htmlFor="firmware-lamp-enabled"
+                  className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  Lamp Control
+                </label>
+                <select
+                  id="firmware-lamp-enabled"
+                  value={firmwareLampEnabled ? 'enabled' : 'disabled'}
+                  onChange={(e) => setFirmwareLampEnabled(e.target.value === 'enabled')}
+                  className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060B19] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                >
+                  <option value="enabled">Enabled</option>
+                  <option value="disabled">Disabled</option>
+                </select>
+              </div>
+              <div>
+                <label
+                  htmlFor="firmware-lamp-pin"
+                  className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  Lamp Relay GPIO
+                </label>
+                <input
+                  id="firmware-lamp-pin"
+                  type="number"
+                  min={0}
+                  max={39}
+                  value={firmwareLampRelayPin}
+                  onChange={(e) =>
+                    setFirmwareLampRelayPin(Math.max(0, Math.min(39, Number(e.target.value) || 18)))
+                  }
+                  className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060B19] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label
+                  htmlFor="firmware-lamp-start-time"
+                  className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  Lamp ON Time
+                </label>
+                <input
+                  id="firmware-lamp-start-time"
+                  type="time"
+                  value={firmwareLampStartTime}
+                  onChange={(e) => setFirmwareLampStartTime(e.target.value)}
+                  className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060B19] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label
+                  htmlFor="firmware-lamp-end-time"
+                  className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  Lamp OFF Time
+                </label>
+                <input
+                  id="firmware-lamp-end-time"
+                  type="time"
+                  value={firmwareLampEndTime}
+                  onChange={(e) => setFirmwareLampEndTime(e.target.value)}
+                  className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#060B19] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+              </div>
+              <div className="sm:col-span-6 flex flex-wrap items-center justify-between gap-2">
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Save per school to Firebase. The ESP32 caches updated times in flash-backed NVS
+                  during its next sync.
+                </p>
+                <button
+                  type="button"
+                  disabled={savingFirmwareLampSettings || !firmwareSchoolId}
+                  onClick={() => void handleSaveFirmwareLampSettings()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-lg cursor-pointer"
+                >
+                  {savingFirmwareLampSettings ? 'Saving...' : 'Save Lamp Settings'}
+                </button>
+              </div>
               {firmwareWifiNetworks.map((net, idx) => (
                 <div key={idx} className="sm:col-span-6 grid grid-cols-1 sm:grid-cols-6 gap-3 items-end">
                   <div className="sm:col-span-3">
@@ -7257,7 +7559,8 @@ export function ConsolePage({
                     </label>
                     <input
                       id={`firmware-wifi-pass-${idx}`}
-                      type="text"
+                      type="password"
+                      autoComplete="new-password"
                       value={net.pass}
                       onChange={(e) => {
                         const val = e.target.value;
@@ -7304,18 +7607,25 @@ export function ConsolePage({
                   </button>
                 </div>
               )}
+              <p className="sm:col-span-6 text-[11px] text-slate-500 dark:text-slate-400">
+                The ESP32 scans asynchronously, tries the strongest available saved network up to
+                10 times, then fails over and continues retrying. WiFi passwords are embedded in
+                the generated firmware.
+              </p>
             </div>
 
             {(() => {
               const selectedFirmwareSchool =
                 schools.find((s) => s.id === firmwareSchoolId) || null;
               const escapeCpp = (val: string) => val.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-              const safeBackendBaseUrl = escapeCpp(window.location.origin);
+              const safeBackendBaseUrl = escapeCpp(firmwareBackendUrl.trim().replace(/\/+$/, ''));
+              const backendUrlIsReachable = isReachableFirmwareBackendUrl(firmwareBackendUrl);
               const rawSchoolName = selectedFirmwareSchool?.schoolName || '';
               const safeSchoolNameLiteral = escapeCpp(rawSchoolName);
               const safeHardwareDeviceKey = escapeCpp(
                 selectedFirmwareSchool?.hardware?.config?.deviceKey || ''
               );
+              const hardwareKeyIsValid = safeHardwareDeviceKey.length >= 30;
               const wifiNetworkRowsCpp = firmwareWifiNetworks
                 .map((net, idx) => {
                   const ssidFallback = idx === 0 ? 'SCHOOL_WIFI_NAME' : `SCHOOL_WIFI_${idx + 1}_NAME`;
@@ -7330,10 +7640,17 @@ export function ConsolePage({
               const relayOnVal = firmwareRelayActiveLow ? 'LOW' : 'HIGH';
               const relayOffVal = firmwareRelayActiveLow ? 'HIGH' : 'LOW';
               const relayModeLabel = firmwareRelayActiveLow ? 'Active-LOW' : 'Active-HIGH';
+              const safeLampPin = Math.max(0, Math.min(39, Math.round(Number(firmwareLampRelayPin || 18))));
+              const safeLampStartTime = /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(firmwareLampStartTime)
+                ? firmwareLampStartTime
+                : '08:00';
+              const safeLampEndTime = /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(firmwareLampEndTime)
+                ? firmwareLampEndTime
+                : '06:00';
               const sketch = `/*
   ============================================================
   BellCraft Automatic School Bell
-  ESP32 FIRMWARE V2.39 - 2-WAY AUTO/MANUAL SYNC + MANUAL CLOUD RING + LOCK + KEYPAD
+  ESP32 FIRMWARE V2.46 - VERIFIED KEYPAD PIN SAVE + NON-BLOCKING WIFI RECOVERY
 
   Dual-Core Separation (Zero Lag, Zero Flash Stalls, Low Heat):
   - CORE 1 (hardwareControlTask, Priority 3 + IRAM GPIO Interrupts):
@@ -7343,10 +7660,10 @@ export function ConsolePage({
     * Password configured remotely in Web Settings (SHA-256 verified online & offline from NVS!)
     * Buttons 1/2/3 (GPIO 14/19/13) via hardware interrupts -> 0ms touch response
     * Relay (GPIO ${safePin}): Exam 3x (2s ON/1s OFF) Start/End + 1s Beep at exact 1/2 Exam Time
-    * LCD 16x2 (HH:MM:SS DAY AU): Shows Current Activity -> NEX <Next> -> HH:MM No Activ.
+    * LCD 16x2: Clock/day/mode + WiFi signal icon; activity name or next activity on row 2
     * Autonomous EEPROM Timetable Engine + 400kHz I2C LCD (zero WiFi/Flash blocking!)
   - CORE 0 (networkSyncTask, Priority 1):
-    * Multi-WiFi: Scans RSSI & connects/roams automatically to strongest Wi-Fi signal
+    * Multi-WiFi: Retries configured networks, skips recently failed APs, and roams to stronger Wi-Fi
     * Firebase RTDB timestamp + HTTPS Date + NTP clock sync + live Hardware Manual Mode telemetry
     * Reuses warm TLS socket for schedules.json (fixes Code=-1 & avoids dropping live poll)
   - Thermal Optimization: 160MHz CPU clock + dual persistent TLS sockets + clean task sleep
@@ -7357,8 +7674,10 @@ export function ConsolePage({
   - Button 2 (GPIO 19, to GND): Scroll UP saved EEPROM activities
   - Button 3 (GPIO 13, to GND): Scroll DOWN saved EEPROM activities
   - 4x4 Matrix Keypad: Rows (R1-R4) = GPIO 32, 33, 25, 26 | Cols (C1-C4) = GPIO 27, 23, 17, 16
+  - Keypad A changes PIN after current PIN verification; B/C browse saved activities; # submits and * deletes/cancels
   - LED Green (GPIO 4): ON when bell rings | LED Red (GPIO 5): ON when online, OFF when offline
   - Relay Pin (GPIO ${safePin}): ${relayModeLabel} (${relayOnVal} = ON, ${relayOffVal} = OFF)
+  - Lamp Relay Pin (GPIO ${safeLampPin}): ${firmwareLampEnabled ? 'Active-LOW' : 'Disabled'} | ON ${safeLampStartTime}, OFF ${safeLampEndTime} (daily; overnight supported)
   - School Identification (${rawSchoolName || 'Unassigned'})
   ============================================================
 */
@@ -7388,18 +7707,25 @@ const int WIFI_NETWORK_COUNT = sizeof(WIFI_NETWORKS) / sizeof(WIFI_NETWORKS[0]);
 const char* BACKEND_API_URL = "${safeBackendBaseUrl}";
 const char* SCHOOL_NAME = "${safeSchoolNameLiteral}";
 const char* HARDWARE_DEVICE_KEY = "${safeHardwareDeviceKey}";
-const char* FW_VERSION  = "2.39";
+const char* FW_VERSION  = "2.46";
 
 // 3. RELAY, BUTTONS, 4x4 KEYPAD, LEDS & I2C LCD/RTC CONFIGURATION
 int activeRelayPin = ${safePin};
 #define RELAY_ON                 ${relayOnVal}
 #define RELAY_OFF                ${relayOffVal}
 #define ALLOW_REMOTE_PIN_CHANGE  false // Keep false so server defaults don't move your wired Relay GPIO
+#define LAMP_CONTROL_ENABLED     ${firmwareLampEnabled ? 'true' : 'false'}
+const int LAMP_RELAY_PIN      = ${safeLampPin};
+#define LAMP_ON                  LOW
+#define LAMP_OFF                 HIGH
+const char* LAMP_START_TIME      = "${safeLampStartTime}";
+const char* LAMP_END_TIME        = "${safeLampEndTime}";
+const char* LAMP_CONFIG_SIGNATURE = "${safeLampStartTime}|${safeLampEndTime}|${firmwareLampEnabled ? '1' : '0'}";
 #define BTN1_MANUAL_PIN          14    // Hold 1.0s = Auto/Manual toggle | 1-Click = Ring (Manual only)
 #define BTN2_UP_PIN              19    // Scroll UP saved EEPROM activities (active LOW to GND)
 #define BTN3_DOWN_PIN            13    // Scroll DOWN saved EEPROM activities (active LOW to GND)
 #define LED_GREEN_PIN            4     // Green LED: ON when bell starts/rings
-#define LED_RED_PIN              5     // Red LED: ON when connected to network, else OFF
+#define LED_RED_PIN              5     // Red LED: ON when joined to a Wi-Fi access point, else OFF
 #define LCD_I2C_ADDR             0x27  // Change to 0x3F if your I2C LCD backpack uses 0x3F
 #define RTC_DS3231_ADDR          0x68  // Optional DS3231/DS1307 I2C RTC on same SDA=21/SCL=22
 #define LCD_SDA_PIN              21
@@ -7422,6 +7748,9 @@ const int OFFLINE_FAIL_THRESHOLD              = 2;    // Declare network offline
 const unsigned long PRESENCE_PING_INTERVAL_MS = 1600; // Fits safely inside dashboard 3.2s window
 const unsigned long TLS_REFRESH_INTERVAL_MS   = 180000;
 const unsigned long HEARTBEAT_INTERVAL_MS     = 30000;
+const unsigned long WIFI_CONNECT_TIMEOUT_MS   = 12000;
+const unsigned long WIFI_RETRY_INTERVAL_MS     = 30000;
+const uint8_t WIFI_MAX_ATTEMPTS_PER_NETWORK    = 10;
 const unsigned long POLL_HTTP_TIMEOUT_MS      = 2800; // Allows reliable TLS while detecting dropouts fast
 const unsigned long SYNC_HTTP_TIMEOUT_MS      = 8500;
 const unsigned long EXAM_ON_MS                = 2000; // Exam: 2 seconds ON per beep
@@ -7511,12 +7840,22 @@ String lcdNoticeLine0              = "";
 String lcdNoticeLine1              = "";
 String keypadPinHash               = "";
 String keypadBuffer                = "";
+String keypadPinChangeOldPin       = "";
+String keypadPinChangeNewPin       = "";
+String pendingPinChangeOldPin      = "";
+String pendingPinChangeNewPin      = "";
+char lampStartTime[6]              = "${safeLampStartTime}";
+char lampEndTime[6]                = "${safeLampEndTime}";
 String lastKeypadActionId          = "";
 String lastWebModeActionId         = "";
 String pendingHwModeActId          = "";
 uint32_t hwModeSeq                 = 0;
 bool keypadLockEnabled             = false;
 bool keypadUnlocked                = false;
+bool pendingPinChangeRequest       = false;
+int keypadPinChangeStage           = 0;
+int pendingPinChangeNotice         = 0;
+bool lampControlEnabled            = LAMP_CONTROL_ENABLED;
 int keypadAutoLockSec              = 45;
 int keypadWrongAttempts            = 0;
 unsigned long keypadUnlockUntilMs  = 0;
@@ -7536,9 +7875,11 @@ volatile bool relayPulseOn         = false;
 volatile bool examRingActive       = false;
 volatile int examBeepStep          = 0;
 volatile bool wifiLinkUp           = false;
+volatile uint8_t wifiSignalLevel   = 0;
 volatile bool hwRtcPresent         = false;
 volatile bool ntpTimeSynced        = false;
 bool wifiStarted                   = false;
+bool wifiWasConnected              = false;
 bool ntpConfigured                 = false;
 bool ntpSyncedLogged               = false;
 volatile bool netClockVerified     = false;
@@ -7554,6 +7895,7 @@ volatile bool pendingSaveModeAct   = false;
 bool wasOfflineMode                = false;
 bool nvsVerified                   = false;
 bool firstPollAttempted            = false;
+bool systemApiWasOnline            = false;
 volatile int timezoneOffsetMin     = ${-new Date().getTimezoneOffset()};
 volatile int consecutivePollFails  = 0;
 double lastSyncedScheduleTs        = 0.0;
@@ -7579,6 +7921,10 @@ unsigned long wifiAttemptStartedMs = 0;
 unsigned long lastWifiScanAtMs     = 0;
 unsigned long lastWifiRoamAtMs     = 0;
 bool wifiAsyncScanRunning          = false;
+bool wifiScanForReconnect          = false;
+bool wifiConnectAttemptPending     = false;
+volatile bool wifiReconnectRequested = false;
+uint8_t wifiConnectAttempts[8]     = {0};
 unsigned long wifiFailedUntilMs[8] = {0};
 PendingCloudAction pendingCloud    = {false, false, false, false, 5, "", ""};
 Preferences preferences;
@@ -7620,6 +7966,8 @@ void onWiFiEvent(WiFiEvent_t event) {
   switch (event) {
     case ARDUINO_EVENT_WIFI_STA_GOT_IP:
       wifiLinkUp = true;
+      wifiReconnectRequested = false;
+      wifiSignalLevel = 1;
       wifiOffLogged = false;
       pendingLcdRefresh = true;
       Serial.println("[WIFI EVENT] Connected! IP=" + WiFi.localIP().toString());
@@ -7627,6 +7975,8 @@ void onWiFiEvent(WiFiEvent_t event) {
     case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
     case ARDUINO_EVENT_WIFI_STA_LOST_IP:
       wifiLinkUp = false;
+      wifiReconnectRequested = true;
+      wifiSignalLevel = 0;
       consecutivePollFails = OFFLINE_FAIL_THRESHOLD;
       pendingLcdRefresh = true;
       if (!wifiOffLogged) {
@@ -7792,12 +8142,26 @@ String padLcdLine(String text) {
 
 // Core 1 ONLY
 void writeLcdLines(const String& l0, const String& l1) {
-  String p0 = padLcdLine(l0);
+  String p0 = l0;
+  if (p0.length() > 15) p0 = p0.substring(0, 15);
+  while (p0.length() < 15) p0 += ' ';
   String p1 = padLcdLine(l1);
+  bool systemOnline = lastSuccessfulPollMs > 0 && !isNetworkOfflineNow();
+  int wifiIconLevel = systemOnline
+    ? (wifiSignalLevel < 1 ? 1 : (wifiSignalLevel > 4 ? 4 : wifiSignalLevel))
+    : 0;
+  static int lastWifiIconLevel = -1;
+  static bool wifiIconWritten = false;
   if (p0 != lastLcdLine0) {
     lcd.setCursor(0, 0);
     lcd.print(p0);
     lastLcdLine0 = p0;
+  }
+  if (!wifiIconWritten || wifiIconLevel != lastWifiIconLevel) {
+    lcd.setCursor(15, 0);
+    lcd.write((uint8_t)wifiIconLevel);
+    lastWifiIconLevel = wifiIconLevel;
+    wifiIconWritten = true;
   }
   if (p1 != lastLcdLine1) {
     lcd.setCursor(0, 1);
@@ -7816,11 +8180,11 @@ void showLcdNotice(const String& l0, const String& l1, unsigned long durationMs 
 
 // Core 1 ONLY
 void updateStatusLeds() {
-  bool netOnline = !isNetworkOfflineNow();
+  bool wifiConnected = wifiLinkUp && WiFi.status() == WL_CONNECTED;
   lockState();
   bool svcLockedNow = serviceLocked;
   unlockState();
-  digitalWrite(LED_RED_PIN, netOnline ? HIGH : LOW);
+  digitalWrite(LED_RED_PIN, wifiConnected ? HIGH : LOW);
   digitalWrite(LED_GREEN_PIN, (!svcLockedNow && ringing) ? HIGH : LOW);
 }
 
@@ -7973,8 +8337,8 @@ bool isTimeInWindow(const char* hmBuf, const String& startStr, const String& end
 }
 
 // Core 1 ONLY — Classic V2.25 LCD Layout:
-// Row 0: "HH:MM:SS DAY  AU" (or !AU when offline)
-// Row 1: "HH:MM <Current Activity>" | "NEX <Next Activity>" | "HH:MM No Activ."
+// Row 0: "HH:MM:SS DAY AU" (or !AU when offline), with system/Wi-Fi status icon at the far right
+// Row 1: Current activity name | NEX <Next Activity> | No Activity
 void updateLcd(bool force = false) {
   unsigned long nowMs = millis();
   if (!force && (nowMs - lastLcdRefreshMs < 200)) return;
@@ -8004,12 +8368,14 @@ void updateLcd(bool force = false) {
 
   String bufSnap = "";
   bool svcLockedSnap = false;
+  int pinChangeStageSnap = 0;
   lockState();
   bufSnap = keypadBuffer;
   svcLockedSnap = serviceLocked;
+  pinChangeStageSnap = keypadPinChangeStage;
   unlockState();
 
-  static const char* DAY_SHORT[7] = {"SUN ", "MON ", "TUES", "WED ", "THUR", "FRI ", "SAT "};
+  static const char* DAY_SHORT[7] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
   time_t nowEpoch = time(nullptr);
   bool hasClock = (nowEpoch >= 1700000000L);
   bool netOff = isNetworkOfflineNow();
@@ -8041,6 +8407,21 @@ void updateLcd(bool force = false) {
     fitOrScrollAfterPrefix("", "", nowMs, true);
     String lockL0 = hasClock ? (String(hmsBuf) + "  LOCKED") : String("===  LOCKED  ===");
     writeLcdLines(lockL0, "SYSTEM LOCKED!  ");
+    return;
+  }
+
+  if (pinChangeStageSnap > 0) {
+    fitOrScrollAfterPrefix("", "", nowMs, true);
+    if (pinChangeStageSnap == 4) {
+      writeLcdLines("SAVING NEW PIN", "Please wait...");
+    } else {
+      String prompt = pinChangeStageSnap == 1
+        ? String("CURRENT PIN")
+        : pinChangeStageSnap == 2 ? String("NEW PIN") : String("CONFIRM NEW PIN");
+      String stars = "";
+      for (size_t i = 0; i < bufSnap.length(); i++) stars += '*';
+      writeLcdLines(prompt, "PIN:" + stars + " #=OK *=DEL");
+    }
     return;
   }
 
@@ -8104,10 +8485,10 @@ void updateLcd(bool force = false) {
 
     String diagLine1 = "";
     if (hasCur) {
-      line1 = fitOrScrollAfterPrefix(String(hmBuf) + " ", String(curSlot.title), nowMs, false);
+      line1 = fitOrScrollAfterPrefix("", String(curSlot.title), nowMs, false);
       diagLine1 = String(hmBuf) + " " + String(curSlot.title);
     } else if (liveCurValid) {
-      line1 = fitOrScrollAfterPrefix(String(hmBuf) + " ", liveCurTit, nowMs, false);
+      line1 = fitOrScrollAfterPrefix("", liveCurTit, nowMs, false);
       diagLine1 = String(hmBuf) + " " + liveCurTit;
     } else if (hasNxt) {
       line1 = fitOrScrollAfterPrefix("NEX ", String(nxtSlot.title), nowMs, false);
@@ -8117,7 +8498,7 @@ void updateLcd(bool force = false) {
       diagLine1 = "NEX " + liveNxtTit;
     } else {
       fitOrScrollAfterPrefix("", "", nowMs, true);
-      line1 = String(hmBuf) + (totalSlots == 0 ? " No SavedAct" : " No Activ.");
+      line1 = totalSlots == 0 ? "No Schedule" : "No Activity";
       diagLine1 = line1;
     }
 
@@ -8213,6 +8594,39 @@ bool isHardwareActionUnlockedNow() {
   return unlocked;
 }
 
+void browseSavedActivity(bool moveUp, const char* source, unsigned long nowMs) {
+  lockState();
+  bool svcLockedNow = serviceLocked;
+  int cnt = offlineSlotCount;
+  String title = "";
+  if (!svcLockedNow && cnt > 0) {
+    if (moveUp) {
+      selectedSlotIdx--;
+      if (selectedSlotIdx < 0) selectedSlotIdx = cnt - 1;
+    } else {
+      selectedSlotIdx++;
+      if (selectedSlotIdx >= cnt) selectedSlotIdx = 0;
+    }
+    title = String(offlineSlots[selectedSlotIdx].title);
+  }
+  int sel = selectedSlotIdx;
+  unlockState();
+
+  if (svcLockedNow) {
+    Serial.println(String("[BILLING LOCK] ") + source + " blocked: SYSTEM LOCKED.");
+    updateLcd(true);
+  } else if (cnt > 0) {
+    lastBrowseAtMs = nowMs;
+    lcdNoticeUntilMs = 0;
+    Serial.println(String("[") + source + "] Slot " + String(sel + 1) + "/" +
+                   String(cnt) + ": " + title);
+    updateLcd(true);
+  } else {
+    Serial.println(String("[") + source + "] No saved activities to browse.");
+    showLcdNotice("NO ACTIVITIES", "Schedule is empty", 1600);
+  }
+}
+
 // Core 1 ONLY — polls 4x4 Matrix Keypad non-blockingly and manages Auto-Lock
 void pollHardwareKeypad() {
   if (!KEYPAD_ENABLED) return;
@@ -8224,6 +8638,9 @@ void pollHardwareKeypad() {
     keypadBuffer = "";
     keypadUnlocked = false;
     keypadUnlockUntilMs = 0;
+    keypadPinChangeStage = 0;
+    keypadPinChangeOldPin = "";
+    keypadPinChangeNewPin = "";
     pendingKeypadNotice = 0;
   }
   unlockState();
@@ -8251,6 +8668,7 @@ void pollHardwareKeypad() {
   bool expiredLock = false;
   int remoteNotice = 0;
   int webModeNote = 0;
+  int pinChangeNote = 0;
   int autoSecSnap = 45;
   lockState();
   if (keypadUnlocked && keypadUnlockUntilMs > 0 && (int32_t)(nowMs - keypadUnlockUntilMs) >= 0) {
@@ -8267,6 +8685,10 @@ void pollHardwareKeypad() {
   if (pendingWebModeNotice != 0) {
     webModeNote = pendingWebModeNotice;
     pendingWebModeNotice = 0;
+  }
+  if (pendingPinChangeNotice != 0) {
+    pinChangeNote = pendingPinChangeNotice;
+    pendingPinChangeNotice = 0;
   }
   if (keypadBuffer.length() > 0 && keypadLastDigitMs > 0 && (nowMs - keypadLastDigitMs >= 15000UL)) {
     keypadBuffer = "";
@@ -8287,22 +8709,38 @@ void pollHardwareKeypad() {
     showLcdNotice("WEB: MANUAL MODE", "B1/Web Manual OK", 1800);
   } else if (webModeNote == 2) {
     showLcdNotice("WEB: AUTO MODE", "Schedules Active", 1800);
+  } else if (pinChangeNote == 1) {
+    Serial.println("[KEYPAD] PIN change completed and synced.");
+    showLcdNotice("PIN UPDATED", "New PIN saved", 2200);
+  } else if (pinChangeNote == 2) {
+    Serial.println("[KEYPAD] PIN change failed; server did not accept the update.");
+    showLcdNotice("PIN CHANGE FAIL", "Check WiFi/HTTPS", 2400);
+  } else if (pinChangeNote == 3) {
+    Serial.println("[KEYPAD] PIN changes require an HTTPS backend.");
+    showLcdNotice("HTTPS REQUIRED", "Use secure server", 2400);
+  } else if (pinChangeNote == 4) {
+    Serial.println("[KEYPAD] Server PIN updated, but NVS cache verification failed.");
+    showLcdNotice("SERVER UPDATED", "FLASH SAVE FAILED", 2600);
   }
 
   if ((nowMs - keyDebounceMs) < 35) return;
   if (raw == stableKey) return;
   stableKey = raw;
   if (stableKey == '\\0') return;
+  Serial.println("[KEYPAD] Key pressed: " + String(stableKey));
 
   lockState();
   bool svcLockedSnap = serviceLocked;
   if (svcLockedSnap) keypadBuffer = "";
   bool lockOn = keypadLockEnabled && (keypadPinHash.length() == 64);
+  bool pinConfigured = keypadPinHash.length() == 64;
   String hashSnap = keypadPinHash;
   String keySnap = activeSchoolKey;
   int autoSec = keypadAutoLockSec;
   bool wasUnlocked = keypadUnlocked;
   unsigned long lockoutEnd = keypadLockoutUntilMs;
+  int pinChangeStageSnap = keypadPinChangeStage;
+  bool keypadBufferHasDigits = keypadBuffer.length() > 0;
   unlockState();
 
   if (svcLockedSnap) {
@@ -8310,7 +8748,12 @@ void pollHardwareKeypad() {
     return;
   }
 
-  if (!lockOn) {
+  if (stableKey == 'B' || stableKey == 'C') {
+    browseSavedActivity(stableKey == 'B', stableKey == 'B' ? "KEYPAD B - UP" : "KEYPAD C - DOWN", nowMs);
+    return;
+  }
+
+  if (!lockOn && pinChangeStageSnap == 0 && stableKey != 'A') {
     if (stableKey == '#' || (stableKey >= '0' && stableKey <= '9')) {
       showLcdNotice("KEYPAD LOCK OFF", "Set PIN+Lock Web", 1600);
     }
@@ -8320,6 +8763,30 @@ void pollHardwareKeypad() {
   if (lockoutEnd > 0 && (int32_t)(nowMs - lockoutEnd) < 0) {
     unsigned long remSec = (lockoutEnd - nowMs + 999UL) / 1000UL;
     showLcdNotice("KEYPAD COOLDOWN", "Wait " + String(remSec) + "s...", 1500);
+    return;
+  }
+
+  if (pinChangeStageSnap == 4) return;
+
+  if (stableKey == 'A' && pinChangeStageSnap == 0) {
+    if (!pinConfigured) {
+      showLcdNotice("PIN NOT SET", "Set PIN from Web", 1800);
+      return;
+    }
+    lockState();
+    keypadPinChangeStage = 1;
+    keypadPinChangeOldPin = "";
+    keypadPinChangeNewPin = "";
+    keypadBuffer = "";
+    keypadLastDigitMs = nowMs;
+    unlockState();
+    Serial.println("[KEYPAD] PIN change started; enter current PIN, then press A or #. Press * to cancel.");
+    updateLcd(true);
+    return;
+  }
+
+  if (stableKey == 'A' && pinChangeStageSnap > 0 && !keypadBufferHasDigits) {
+    showLcdNotice("ENTER PIN FIRST", "Type PIN + A/#", 1500);
     return;
   }
 
@@ -8335,6 +8802,28 @@ void pollHardwareKeypad() {
   }
 
   if (stableKey == '*') {
+    if (pinChangeStageSnap > 0) {
+      bool cancelled = false;
+      lockState();
+      if (keypadBuffer.length() > 0) {
+        keypadBuffer.remove(keypadBuffer.length() - 1);
+        keypadLastDigitMs = nowMs;
+      } else {
+        keypadPinChangeStage = 0;
+        keypadPinChangeOldPin = "";
+        keypadPinChangeNewPin = "";
+        cancelled = true;
+      }
+      unlockState();
+      if (cancelled) {
+        Serial.println("[KEYPAD] PIN change cancelled.");
+        showLcdNotice("PIN CHANGE", "Cancelled", 1500);
+      } else {
+        updateLcd(true);
+      }
+      return;
+    }
+
     bool didBackspace = false;
     bool didRelock = false;
     lockState();
@@ -8358,12 +8847,91 @@ void pollHardwareKeypad() {
     return;
   }
 
-  if (stableKey == '#') {
+  if (stableKey == '#' || (stableKey == 'A' && pinChangeStageSnap > 0)) {
     String typed = "";
     lockState();
     typed = keypadBuffer;
     keypadBuffer = "";
     unlockState();
+
+    if (pinChangeStageSnap > 0 && pinChangeStageSnap < 4) {
+      if (typed.length() < 4) {
+        showLcdNotice(
+          "MIN 4 DIGITS!",
+          pinChangeStageSnap > 0 ? "Enter PIN + A/#" : "Enter PIN + #",
+          1500
+        );
+        return;
+      }
+      if (pinChangeStageSnap == 1) {
+        if (verifyKeypadPinHash(typed, hashSnap, keySnap)) {
+          lockState();
+          keypadPinChangeOldPin = typed;
+          keypadPinChangeStage = 2;
+          keypadWrongAttempts = 0;
+          keypadLockoutUntilMs = 0;
+          keypadLastDigitMs = 0;
+          unlockState();
+          Serial.println("[KEYPAD] Current PIN verified; enter new PIN, then press A or #.");
+          updateLcd(true);
+        } else {
+          bool trippedCooldown = false;
+          lockState();
+          keypadWrongAttempts++;
+          if (keypadWrongAttempts >= 5) {
+            keypadLockoutUntilMs = nowMs + 30000UL;
+            keypadWrongAttempts = 0;
+            trippedCooldown = true;
+          }
+          keypadPinChangeStage = 0;
+          keypadPinChangeOldPin = "";
+          keypadPinChangeNewPin = "";
+          unlockState();
+          Serial.println("[KEYPAD] Current PIN was incorrect.");
+          showLcdNotice(
+            trippedCooldown ? "TOO MANY TRIES" : "WRONG PASSWORD!",
+            trippedCooldown ? "Wait 30s Lockout" : "Change cancelled",
+            2200
+          );
+        }
+      } else if (pinChangeStageSnap == 2) {
+        lockState();
+        keypadPinChangeNewPin = typed;
+        keypadPinChangeStage = 3;
+        keypadLastDigitMs = 0;
+        unlockState();
+        Serial.println("[KEYPAD] New PIN entered; confirm with A or #.");
+        updateLcd(true);
+      } else {
+        String proposedPin = "";
+        lockState();
+        proposedPin = keypadPinChangeNewPin;
+        if (typed == proposedPin && !pendingPinChangeRequest) {
+          pendingPinChangeOldPin = keypadPinChangeOldPin;
+          pendingPinChangeNewPin = proposedPin;
+          pendingPinChangeRequest = true;
+          keypadPinChangeStage = 4;
+          keypadPinChangeOldPin = "";
+          keypadPinChangeNewPin = "";
+          keypadLastDigitMs = 0;
+        } else if (typed != proposedPin) {
+          keypadPinChangeNewPin = "";
+          keypadPinChangeStage = 2;
+        }
+        bool requestBusy = pendingPinChangeRequest && keypadPinChangeStage != 4;
+        unlockState();
+        if (requestBusy) {
+          showLcdNotice("PIN CHANGE BUSY", "Try again later", 1800);
+        } else if (typed != proposedPin) {
+          Serial.println("[KEYPAD] New PIN confirmation did not match.");
+          showLcdNotice("PINS DIFFER", "Enter new PIN again", 1800);
+        } else {
+          Serial.println("[KEYPAD] PIN change queued for secure server update.");
+          updateLcd(true);
+        }
+      }
+      return;
+    }
 
     if (typed.length() < 4) {
       showLcdNotice("MIN 4 DIGITS!", "Enter PIN + #", 1500);
@@ -8412,8 +8980,33 @@ void initializeHardwareIndicators() {
   Wire.begin(LCD_SDA_PIN, LCD_SCL_PIN);
   Wire.setClock(400000); // 400kHz Fast I2C keeps Core 1 LCD updates ultra-short
   lcd.init();
+  uint8_t wifiFullGlyph[8] = {
+    0b11111, 0b00000, 0b01110, 0b10001,
+    0b00100, 0b00100, 0b00000, 0b00100
+  };
+  uint8_t wifiDisconnectedGlyph[8] = {
+    0b10001, 0b01010, 0b00100, 0b01010,
+    0b10001, 0b00000, 0b00100, 0b00000
+  };
+  uint8_t wifiLowGlyph[8] = {
+    0b00000, 0b00000, 0b00000, 0b00000,
+    0b00000, 0b00000, 0b00100, 0b00100
+  };
+  uint8_t wifiMediumGlyph[8] = {
+    0b00000, 0b00000, 0b00000, 0b01110,
+    0b10001, 0b00100, 0b00100, 0b00100
+  };
+  uint8_t wifiGoodGlyph[8] = {
+    0b00000, 0b01110, 0b10001, 0b00000,
+    0b01110, 0b10001, 0b00100, 0b00100
+  };
+  lcd.createChar(0, wifiDisconnectedGlyph);
+  lcd.createChar(1, wifiLowGlyph);
+  lcd.createChar(2, wifiMediumGlyph);
+  lcd.createChar(3, wifiGoodGlyph);
+  lcd.createChar(4, wifiFullGlyph);
   lcd.backlight();
-  writeLcdLines("BellCraft V2.36", "2WayMode+LockOK");
+  writeLcdLines("BellCraft V2.46", "VerifiedPIN+WiFi");
 }
 
 void setRelayHardware(bool turnOn) {
@@ -8432,6 +9025,107 @@ void initializeRelay() {
   examRingActive = false;
   examBeepStep = 0;
   Serial.println("Relay initialized on GPIO " + String(activeRelayPin) + " | Polarity: " + String(RELAY_ON == LOW ? "Active-LOW (ON=LOW)" : "Active-HIGH (ON=HIGH)"));
+}
+
+void initializeLampRelay() {
+  if (!LAMP_CONTROL_ENABLED) return;
+  pinMode(LAMP_RELAY_PIN, OUTPUT);
+  digitalWrite(LAMP_RELAY_PIN, LAMP_OFF);
+  Serial.println("Lamp relay initialized on GPIO " + String(LAMP_RELAY_PIN));
+}
+
+void setLampHardware(bool turnOn) {
+  if (!LAMP_CONTROL_ENABLED) return;
+  digitalWrite(LAMP_RELAY_PIN, turnOn ? LAMP_ON : LAMP_OFF);
+}
+
+bool isValidLampTime(const char* value) {
+  if (!value || strlen(value) != 5 || value[2] != ':') return false;
+  for (int i = 0; i < 5; i++) {
+    if (i == 2) continue;
+    if (value[i] < '0' || value[i] > '9') return false;
+  }
+  int hour = (value[0] - '0') * 10 + (value[1] - '0');
+  int minute = (value[3] - '0') * 10 + (value[4] - '0');
+  return hour <= 23 && minute <= 59;
+}
+
+void loadLampSettingsFromNvs() {
+  String storedSignature = preferences.getString("lampCfg", "");
+  bool useFirmwareSettings = storedSignature != String(LAMP_CONFIG_SIGNATURE);
+  String start = useFirmwareSettings
+    ? String(LAMP_START_TIME)
+    : preferences.getString("lampOn", LAMP_START_TIME);
+  String end = useFirmwareSettings
+    ? String(LAMP_END_TIME)
+    : preferences.getString("lampOff", LAMP_END_TIME);
+  bool enabled = useFirmwareSettings
+    ? LAMP_CONTROL_ENABLED
+    : preferences.getBool("lampEn", LAMP_CONTROL_ENABLED);
+  if (!isValidLampTime(start.c_str())) start = LAMP_START_TIME;
+  if (!isValidLampTime(end.c_str())) end = LAMP_END_TIME;
+
+  lockState();
+  strlcpy(lampStartTime, start.c_str(), sizeof(lampStartTime));
+  strlcpy(lampEndTime, end.c_str(), sizeof(lampEndTime));
+  lampControlEnabled = enabled;
+  unlockState();
+
+  if (useFirmwareSettings) {
+    bool saved = preferences.putString("lampOn", start) > 0;
+    saved = preferences.putString("lampOff", end) > 0 && saved;
+    saved = preferences.putBool("lampEn", enabled) && saved;
+    saved = preferences.putString("lampCfg", LAMP_CONFIG_SIGNATURE) > 0 && saved;
+    if (!saved) {
+      Serial.println("[LAMP NVS] Failed to save the generated lamp schedule.");
+    }
+  }
+  Serial.println("[LAMP NVS] Loaded daily schedule: ON " + start + ", OFF " + end +
+                 " | Enabled=" + String(enabled ? "yes" : "no"));
+}
+
+void updateLampSchedule(time_t nowEpoch) {
+  static bool lampState = false;
+  bool enabled;
+  char startTime[6];
+  char endTime[6];
+  lockState();
+  enabled = lampControlEnabled;
+  strlcpy(startTime, lampStartTime, sizeof(startTime));
+  strlcpy(endTime, lampEndTime, sizeof(endTime));
+  unlockState();
+
+  if (!LAMP_CONTROL_ENABLED || !enabled) {
+    if (lampState) {
+      lampState = false;
+      setLampHardware(false);
+    }
+    return;
+  }
+  if (nowEpoch < 1700000000L) {
+    if (lampState) {
+      lampState = false;
+      setLampHardware(false);
+    }
+    return;
+  }
+
+  struct tm t;
+  localtime_r(&nowEpoch, &t);
+  char hmBuf[6];
+  snprintf(hmBuf, sizeof(hmBuf), "%02d:%02d", t.tm_hour, t.tm_min);
+
+  int startVsEnd = strcmp(startTime, endTime);
+  bool lampShouldBeOn = startVsEnd < 0
+    ? (strcmp(hmBuf, startTime) >= 0 && strcmp(hmBuf, endTime) < 0)
+    : (startVsEnd > 0 &&
+       (strcmp(hmBuf, startTime) >= 0 || strcmp(hmBuf, endTime) < 0));
+
+  if (lampShouldBeOn != lampState) {
+    lampState = lampShouldBeOn;
+    setLampHardware(lampState);
+    Serial.println(String("[LAMP] Schedule control: ") + (lampState ? "ON" : "OFF"));
+  }
 }
 
 // Core 1 ONLY
@@ -8653,26 +9347,7 @@ void checkHardwareButtons() {
     b2NextRepeatMs = nowMs + 220;
   }
   if (b2Fire) {
-    lockState();
-    bool svcLockedNow = serviceLocked;
-    int cnt = offlineSlotCount;
-    String title = "";
-    if (!svcLockedNow && cnt > 0) {
-      selectedSlotIdx--;
-      if (selectedSlotIdx < 0) selectedSlotIdx = cnt - 1;
-      title = String(offlineSlots[selectedSlotIdx].title);
-    }
-    int sel = selectedSlotIdx;
-    unlockState();
-    if (svcLockedNow) {
-      Serial.println("[BILLING LOCK] Button 2 blocked: SYSTEM LOCKED.");
-      updateLcd(true);
-    } else if (cnt > 0) {
-      lastBrowseAtMs = nowMs;
-      lcdNoticeUntilMs = 0;
-      Serial.println("[BUTTON 2 - UP] Slot " + String(sel + 1) + "/" + String(cnt) + ": " + title);
-      updateLcd(true);
-    }
+    browseSavedActivity(true, "BUTTON 2 - UP", nowMs);
   }
 
   // Button 3 (GPIO 13): Select DOWN saved EEPROM activity
@@ -8694,26 +9369,7 @@ void checkHardwareButtons() {
     b3NextRepeatMs = nowMs + 220;
   }
   if (b3Fire) {
-    lockState();
-    bool svcLockedNow = serviceLocked;
-    int cnt = offlineSlotCount;
-    String title = "";
-    if (!svcLockedNow && cnt > 0) {
-      selectedSlotIdx++;
-      if (selectedSlotIdx >= cnt) selectedSlotIdx = 0;
-      title = String(offlineSlots[selectedSlotIdx].title);
-    }
-    int sel = selectedSlotIdx;
-    unlockState();
-    if (svcLockedNow) {
-      Serial.println("[BILLING LOCK] Button 3 blocked: SYSTEM LOCKED.");
-      updateLcd(true);
-    } else if (cnt > 0) {
-      lastBrowseAtMs = nowMs;
-      lcdNoticeUntilMs = 0;
-      Serial.println("[BUTTON 3 - DOWN] Slot " + String(sel + 1) + "/" + String(cnt) + ": " + title);
-      updateLcd(true);
-    }
+    browseSavedActivity(false, "BUTTON 3 - DOWN", nowMs);
   }
 }
 
@@ -8969,33 +9625,97 @@ int findConfiguredWifiIndexBySsid(const String& foundSsid) {
   return -1;
 }
 
+bool resetWifiAttemptBudgetIfExhausted() {
+  int configuredCount = 0;
+  bool hasRemainingAttempt = false;
+  for (int i = 0; i < WIFI_NETWORK_COUNT; i++) {
+    if (!isConfiguredWifiEntry(i)) continue;
+    configuredCount++;
+    if (wifiConnectAttempts[i] < WIFI_MAX_ATTEMPTS_PER_NETWORK) {
+      hasRemainingAttempt = true;
+    }
+  }
+  if (configuredCount == 0 || hasRemainingAttempt) return false;
+
+  memset(wifiConnectAttempts, 0, sizeof(wifiConnectAttempts));
+  Serial.println("[WIFI] All saved networks reached 10 attempts; starting a new retry cycle.");
+  return true;
+}
+
+void beginWifiAttempt(int credIdx, const uint8_t* bssid, int32_t channel, int32_t rssi, const char* reasonTag);
+
+int findNextWifiCandidate() {
+  resetWifiAttemptBudgetIfExhausted();
+  for (int step = 0; step < WIFI_NETWORK_COUNT; step++) {
+    int idx = (fallbackWifiCursor + step) % WIFI_NETWORK_COUNT;
+    if (isConfiguredWifiEntry(idx) &&
+        wifiConnectAttempts[idx] < WIFI_MAX_ATTEMPTS_PER_NETWORK) {
+      fallbackWifiCursor = idx;
+      return idx;
+    }
+  }
+  return -1;
+}
+
+void startWifiScan(bool forReconnect) {
+  if (wifiAsyncScanRunning) return;
+  wifiScanForReconnect = forReconnect;
+  wifiAsyncScanRunning = true;
+  lastWifiScanAtMs = millis();
+  Serial.println(forReconnect
+    ? "[WIFI] Starting non-blocking recovery scan..."
+    : "[WIFI] Starting non-blocking strongest-signal scan...");
+  WiFi.scanNetworks(true, false, false, 160);
+}
+
+void tryNextWifiCandidate(const char* reasonTag) {
+  int idx = findNextWifiCandidate();
+  if (idx >= 0) {
+    beginWifiAttempt(idx, NULL, 0, -999, reasonTag);
+    return;
+  }
+  lastWifiRetryMs = millis();
+  Serial.println("[WIFI] No saved networks configured; recovery will retry.");
+}
+
 void beginWifiAttempt(int credIdx, const uint8_t* bssid, int32_t channel, int32_t rssi, const char* reasonTag) {
   if (!isConfiguredWifiEntry(credIdx)) return;
   closePollSocket();
   closeDeviceSocket();
   if (WiFi.status() == WL_CONNECTED) {
+    wifiConnectAttemptPending = false;
     WiFi.disconnect(false, false);
-    delay(40);
   }
   WiFi.setTxPower(WIFI_POWER_17dBm);
   WiFi.setSleep(false); // Full RF speed while associating & establishing TLS
-  WiFi.setAutoReconnect(true);
+  WiFi.setAutoReconnect(false);
   activeWifiIdx = credIdx;
   wifiAttemptStartedMs = millis();
+  wifiConnectAttemptPending = true;
+  wifiReconnectRequested = false;
+  wifiConnectAttempts[credIdx]++;
+  lastWifiRetryMs = wifiAttemptStartedMs;
 
   if (bssid != NULL && channel > 0) {
     WiFi.begin(WIFI_NETWORKS[credIdx].ssid, WIFI_NETWORKS[credIdx].pass, channel, bssid, true);
-    Serial.println("[WIFI " + String(reasonTag) + "] Connecting strongest AP: " + String(WIFI_NETWORKS[credIdx].ssid) +
-                   " (RSSI=" + String(rssi) + " dBm, CH=" + String(channel) + ")");
+    Serial.println("[WIFI " + String(reasonTag) + "] Attempt " +
+                   String(wifiConnectAttempts[credIdx]) + "/" +
+                   String(WIFI_MAX_ATTEMPTS_PER_NETWORK) + " on strongest AP: " +
+                   String(WIFI_NETWORKS[credIdx].ssid) + " (RSSI=" +
+                   String(rssi) + " dBm, CH=" + String(channel) + ")");
   } else {
     WiFi.begin(WIFI_NETWORKS[credIdx].ssid, WIFI_NETWORKS[credIdx].pass);
-    Serial.println("[WIFI " + String(reasonTag) + "] Trying Wi-Fi #" + String(credIdx + 1) + ": " + String(WIFI_NETWORKS[credIdx].ssid));
+    Serial.println("[WIFI " + String(reasonTag) + "] Attempt " +
+                   String(wifiConnectAttempts[credIdx]) + "/" +
+                   String(WIFI_MAX_ATTEMPTS_PER_NETWORK) + " on Wi-Fi #" +
+                   String(credIdx + 1) + ": " + String(WIFI_NETWORKS[credIdx].ssid));
   }
 }
 
 // Evaluates scan results & connects ONLY if disconnected OR a clearly stronger AP (+8 dBm) is found
 bool applyBestFromWifiScanResults(int scanCount, bool forceConnectIfDisconnected) {
   unsigned long nowMs = millis();
+  if (forceConnectIfDisconnected) resetWifiAttemptBudgetIfExhausted();
   int bestCredIdx = -1;
   int bestScanIdx = -1;
   int32_t bestRssi = -999;
@@ -9003,7 +9723,13 @@ bool applyBestFromWifiScanResults(int scanCount, bool forceConnectIfDisconnected
   for (int s = 0; s < scanCount; s++) {
     int credIdx = findConfiguredWifiIndexBySsid(WiFi.SSID(s));
     if (credIdx < 0) continue;
-    if (credIdx < 8 && wifiFailedUntilMs[credIdx] > 0 && (int32_t)(nowMs - wifiFailedUntilMs[credIdx]) < 0) {
+    if (forceConnectIfDisconnected &&
+        wifiConnectAttempts[credIdx] >= WIFI_MAX_ATTEMPTS_PER_NETWORK) {
+      continue;
+    }
+    if (!forceConnectIfDisconnected && credIdx < 8 &&
+        wifiFailedUntilMs[credIdx] > 0 &&
+        (int32_t)(nowMs - wifiFailedUntilMs[credIdx]) < 0) {
       continue;
     }
     int32_t rssi = WiFi.RSSI(s);
@@ -9011,20 +9737,6 @@ bool applyBestFromWifiScanResults(int scanCount, bool forceConnectIfDisconnected
       bestRssi = rssi;
       bestCredIdx = credIdx;
       bestScanIdx = s;
-    }
-  }
-
-  // If all visible configured APs are in temporary failure cooldown, pick highest RSSI anyway
-  if (bestCredIdx < 0 && forceConnectIfDisconnected) {
-    for (int s = 0; s < scanCount; s++) {
-      int credIdx = findConfiguredWifiIndexBySsid(WiFi.SSID(s));
-      if (credIdx < 0) continue;
-      int32_t rssi = WiFi.RSSI(s);
-      if (rssi > bestRssi) {
-        bestRssi = rssi;
-        bestCredIdx = credIdx;
-        bestScanIdx = s;
-      }
     }
   }
 
@@ -9075,51 +9787,67 @@ void connectWiFi() {
   WiFi.mode(WIFI_STA);
   WiFi.setTxPower(WIFI_POWER_17dBm); // Slightly lower RF peak reduces Wi-Fi chip heat
   WiFi.setSleep(false);             // Full RF until initial clock + TLS complete, then modem-sleep
-  WiFi.setAutoReconnect(true);
+  WiFi.setAutoReconnect(false);
   wifiStarted = true;
-  lastWifiRetryMs = millis();
-  lastWifiScanAtMs = millis();
-
-  Serial.println("Scanning configured school Wi-Fi networks for strongest signal...");
-  int found = WiFi.scanNetworks(false, false, false, 180);
-  if (found > 0 && applyBestFromWifiScanResults(found, true)) {
-    return;
-  }
-  if (found >= 0) WiFi.scanDelete();
-
-  // Fallback for hidden SSIDs or scan miss
-  for (int step = 0; step < WIFI_NETWORK_COUNT; step++) {
-    int idx = (fallbackWifiCursor + step) % WIFI_NETWORK_COUNT;
-    if (isConfiguredWifiEntry(idx)) {
-      fallbackWifiCursor = (idx + 1) % WIFI_NETWORK_COUNT;
-      beginWifiAttempt(idx, NULL, 0, -999, "FALLBACK");
-      return;
-    }
-  }
-  if (WIFI_NETWORK_COUNT > 0) {
-    beginWifiAttempt(0, NULL, 0, -999, "DEFAULT");
-  }
+  Serial.println("[WIFI] Station ready; starting asynchronous network discovery.");
+  startWifiScan(true);
 }
 
 void maintainWiFi() {
   unsigned long nowMs = millis();
-  if (WiFi.status() == WL_CONNECTED) {
+  wl_status_t status = WiFi.status();
+
+  if (!wifiStarted) {
+    connectWiFi();
+    return;
+  }
+
+  if (wifiAsyncScanRunning) {
+    int scanRes = WiFi.scanComplete();
+    if (scanRes == WIFI_SCAN_RUNNING) {
+      if (WiFi.status() != WL_CONNECTED) return;
+    } else {
+      wifiAsyncScanRunning = false;
+      bool reconnectScan = wifiScanForReconnect;
+      wifiScanForReconnect = false;
+      if (scanRes >= 0) {
+        bool connected = WiFi.status() == WL_CONNECTED;
+        if (applyBestFromWifiScanResults(scanRes, reconnectScan && !connected)) {
+          return;
+        }
+      } else {
+        WiFi.scanDelete();
+        if (scanRes == WIFI_SCAN_FAILED) {
+          Serial.println("[WIFI] Scan failed; will try saved credentials directly.");
+        }
+      }
+      if (reconnectScan && WiFi.status() != WL_CONNECTED) {
+        tryNextWifiCandidate("FALLBACK");
+        return;
+      }
+    }
+  }
+
+  if (status == WL_CONNECTED) {
+    if (!wifiWasConnected) {
+      wifiWasConnected = true;
+      firstPollAttempted = false;
+      lastPollMs = 0;
+      lastSuccessfulPollMs = 0;
+      consecutivePollFails = 0;
+      lastHeartbeatMs = 0;
+      lastPresencePingMs = 0;
+      systemApiWasOnline = false;
+      pendingScheduleSync = true;
+      Serial.println("[WIFI] Link restored; immediately resuming BellCraft API and schedule sync.");
+    }
     wifiLinkUp = true;
+    int32_t rssi = WiFi.RSSI();
+    wifiSignalLevel = rssi >= -55 ? 4 : rssi >= -67 ? 3 : rssi >= -75 ? 2 : 1;
+    wifiConnectAttemptPending = false;
+    memset(wifiConnectAttempts, 0, sizeof(wifiConnectAttempts));
     if (activeWifiIdx >= 0 && activeWifiIdx < 8) {
       wifiFailedUntilMs[activeWifiIdx] = 0;
-    }
-
-    // Complete pending async roam scan without blocking live polls
-    if (wifiAsyncScanRunning) {
-      int scanRes = WiFi.scanComplete();
-      if (scanRes >= 0) {
-        wifiAsyncScanRunning = false;
-        applyBestFromWifiScanResults(scanRes, false);
-      } else if (scanRes == WIFI_SCAN_FAILED) {
-        wifiAsyncScanRunning = false;
-        WiFi.scanDelete();
-      }
-      return;
     }
 
     // Auto-roam check: if connected Wi-Fi is weak (<= -76 dBm) or failing HTTP, scan silently for a stronger configured AP
@@ -9128,41 +9856,38 @@ void maintainWiFi() {
     if (signalWeak && !ringing && WIFI_NETWORK_COUNT > 1 &&
         (lastWifiScanAtMs == 0 || nowMs - lastWifiScanAtMs >= 35000UL) &&
         (lastWifiRoamAtMs == 0 || nowMs - lastWifiRoamAtMs >= 45000UL)) {
-      lastWifiScanAtMs = nowMs;
-      wifiAsyncScanRunning = true;
-      WiFi.scanNetworks(true, false, false, 150);
+      startWifiScan(false);
     }
     return;
   }
 
+  wifiWasConnected = false;
   wifiLinkUp = false;
-  wifiAsyncScanRunning = false;
-  if (!wifiStarted) { connectWiFi(); return; }
+  wifiSignalLevel = 0;
+  bool authFailed = status == WL_CONNECT_FAILED || status == WL_NO_SSID_AVAIL;
+  bool timedOut = wifiConnectAttemptPending &&
+                  nowMs - wifiAttemptStartedMs >= WIFI_CONNECT_TIMEOUT_MS;
 
-  // If current AP attempt stalled > 8s, cool down that AP briefly and try strongest remaining Wi-Fi
-  wl_status_t st = WiFi.status();
-  bool authFailed = (st == WL_CONNECT_FAILED || st == WL_NO_SSID_AVAIL);
-  bool timedOut = (wifiAttemptStartedMs > 0 && (nowMs - wifiAttemptStartedMs >= 8000UL));
-  if (authFailed || timedOut || (nowMs - lastWifiRetryMs >= 10000UL)) {
+  if (wifiConnectAttemptPending && !authFailed && !timedOut) return;
+
+  if (wifiConnectAttemptPending && (authFailed || timedOut)) {
+    if (activeWifiIdx >= 0 && activeWifiIdx < 8) {
+      wifiFailedUntilMs[activeWifiIdx] = nowMs + 60000UL;
+      Serial.println("[WIFI] Network attempt failed: " +
+                     String(WIFI_NETWORKS[activeWifiIdx].ssid) + " (" +
+                     String(wifiConnectAttempts[activeWifiIdx]) + "/" +
+                     String(WIFI_MAX_ATTEMPTS_PER_NETWORK) + ").");
+    }
+    wifiConnectAttemptPending = false;
     lastWifiRetryMs = nowMs;
-    if ((authFailed || timedOut) && activeWifiIdx >= 0 && activeWifiIdx < 8) {
-      wifiFailedUntilMs[activeWifiIdx] = nowMs + 35000UL;
-    }
-    lastWifiScanAtMs = nowMs;
-    int found = WiFi.scanNetworks(false, false, false, 160);
-    if (found > 0 && applyBestFromWifiScanResults(found, true)) {
-      return;
-    }
-    if (found >= 0) WiFi.scanDelete();
+  }
 
-    for (int step = 0; step < WIFI_NETWORK_COUNT; step++) {
-      int idx = (fallbackWifiCursor + step) % WIFI_NETWORK_COUNT;
-      if (isConfiguredWifiEntry(idx)) {
-        fallbackWifiCursor = (idx + 1) % WIFI_NETWORK_COUNT;
-        beginWifiAttempt(idx, NULL, 0, -999, "RECONNECT");
-        return;
-      }
-    }
+  bool retryDue = wifiReconnectRequested || authFailed || timedOut ||
+                  nowMs - lastWifiRetryMs >= WIFI_RETRY_INTERVAL_MS;
+  if (retryDue) {
+    wifiReconnectRequested = false;
+    resetWifiAttemptBudgetIfExhausted();
+    startWifiScan(true);
   }
 }
 
@@ -9195,6 +9920,97 @@ bool sendCommandAck(const String& cmdId) {
   return false;
 }
 
+// Core 0 ONLY — securely updates the PIN at the backend and caches its hash in NVS.
+void processPendingKeypadPinChange() {
+  String currentPin = "";
+  String newPin = "";
+  lockState();
+  if (!pendingPinChangeRequest) {
+    unlockState();
+    return;
+  }
+  currentPin = pendingPinChangeOldPin;
+  newPin = pendingPinChangeNewPin;
+  pendingPinChangeRequest = false;
+  unlockState();
+
+  if (String(BACKEND_API_URL).startsWith("https://") == false) {
+    Serial.println("[KEYPAD] PIN change refused: backend URL must use HTTPS.");
+    lockState();
+    keypadPinChangeStage = 0;
+    pendingPinChangeOldPin = "";
+    pendingPinChangeNewPin = "";
+    pendingPinChangeNotice = 3;
+    unlockState();
+    return;
+  }
+
+  String devUrl = String(BACKEND_API_URL) + "/api/esp32/keypad/change-pin";
+  deviceHttp.setReuse(true);
+  deviceHttp.setConnectTimeout(SYNC_HTTP_TIMEOUT_MS);
+  deviceHttp.setTimeout(SYNC_HTTP_TIMEOUT_MS);
+  if (!deviceHttp.begin(devUrl)) {
+    closeDeviceSocket();
+    lockState();
+    keypadPinChangeStage = 0;
+    pendingPinChangeOldPin = "";
+    pendingPinChangeNewPin = "";
+    pendingPinChangeNotice = 2;
+    unlockState();
+    Serial.println("[KEYPAD] Could not start secure PIN change request.");
+    return;
+  }
+
+  deviceHttp.addHeader("Content-Type", "application/json");
+  deviceHttp.addHeader("X-Hardware-Key", HARDWARE_DEVICE_KEY);
+  String payload = "{\\"currentPin\\":\\"" + currentPin + "\\","
+                 + "\\"newPin\\":\\"" + newPin + "\\"}";
+  int code = deviceHttp.POST(payload);
+  String response = deviceHttp.getString();
+  DynamicJsonDocument responseDoc(128);
+  DeserializationError responseErr = deserializeJson(responseDoc, response);
+  bool serverAccepted = code >= 200 && code < 300 &&
+                        !responseErr && responseDoc["ok"].is<bool>() &&
+                        responseDoc["ok"].as<bool>();
+  if (serverAccepted) {
+    String schoolKeySnap = "";
+    lockState();
+    schoolKeySnap = activeSchoolKey;
+    unlockState();
+    String nextHash = computeSha256Hex(newPin + ":" + schoolKeySnap);
+    lockState();
+    keypadPinHash = nextHash;
+    keypadUnlocked = false;
+    keypadUnlockUntilMs = 0;
+    keypadPinChangeStage = 0;
+    pendingPinChangeOldPin = "";
+    pendingPinChangeNewPin = "";
+    pendingSecurityReport = true;
+    pendingPinChangeNotice = 0;
+    unlockState();
+    bool cacheWritten = preferences.putString("kpHash", nextHash) > 0;
+    bool cacheVerified = cacheWritten && preferences.getString("kpHash", "") == nextHash;
+    lockState();
+    pendingPinChangeNotice = cacheVerified ? 1 : 4;
+    unlockState();
+    if (!cacheVerified) {
+      Serial.println("[SECURITY] Server accepted the PIN, but NVS cache write/readback failed.");
+    } else {
+      Serial.println("[SECURITY] New keypad PIN synced and cached in NVS.");
+    }
+    return;
+  }
+
+  closeDeviceSocket();
+  lockState();
+  keypadPinChangeStage = 0;
+  pendingPinChangeOldPin = "";
+  pendingPinChangeNewPin = "";
+  pendingPinChangeNotice = 2;
+  unlockState();
+  Serial.println("[KEYPAD] Secure PIN change request failed with HTTP " + String(code) + ".");
+}
+
 // Core 0 ONLY (uses dedicated deviceHttp keep-alive socket -> ZERO collision with pollHttp!)
 void sendFastPresencePing() {
   if (!wifiLinkUp || WiFi.status() != WL_CONNECTED || strlen(HARDWARE_DEVICE_KEY) < 30 || consecutivePollFails >= 1) return;
@@ -9215,7 +10031,8 @@ void sendFastPresencePing() {
   if (deviceHttp.begin(devUrl)) {
     deviceHttp.addHeader("Content-Type", "application/json");
     deviceHttp.addHeader("X-Hardware-Key", HARDWARE_DEVICE_KEY);
-    String payload = String("{\\"lastSeenMs\\":{\\".sv\\":\\"timestamp\\"}");
+    String payload = String("{\\"chipId\\":\\"") + chipIdHex
+                   + "\\",\\"lastSeenMs\\":{\\".sv\\":\\"timestamp\\"}";
     if (secDirty || hwModeDirty) {
       payload += ",\\"hardwareManualMode\\":" + String(manSnap ? "true" : "false")
                + ",\\"keypadLocked\\":" + String(lockSnap ? "true" : "false");
@@ -9551,6 +10368,7 @@ void syncOfflineScheduleCache() {
 
 // Core 0 ONLY
 void pollSchoolBell() {
+  static bool pollConfigWarningShown = false;
   lockState();
   bool assignedSnap = deviceAssigned;
   String schoolKeySnap = activeSchoolKey;
@@ -9560,11 +10378,21 @@ void pollSchoolBell() {
   unlockState();
 
   if (!assignedSnap || schoolKeySnap.length() < 2 || strlen(HARDWARE_DEVICE_KEY) < 30) {
+    if (!pollConfigWarningShown) {
+      Serial.print("[SYSTEM] API poll skipped: assignment=");
+      Serial.print(assignedSnap ? "yes" : "no");
+      Serial.print(", schoolKeyPresent=");
+      Serial.print(schoolKeySnap.length() >= 2 ? "yes" : "no");
+      Serial.print(", deviceKeyLength=");
+      Serial.println(strlen(HARDWARE_DEVICE_KEY));
+      pollConfigWarningShown = true;
+    }
     lockState();
     pendingCloud.hasStop = true;
     unlockState();
     return;
   }
+  pollConfigWarningShown = false;
   if (!wifiLinkUp || WiFi.status() != WL_CONNECTED) return;
 
   String url = String(BACKEND_API_URL) + "/api/esp32/feed/live";
@@ -9581,6 +10409,12 @@ void pollSchoolBell() {
 
   if (!pollHttp.begin(url)) {
     consecutivePollFails++;
+    if (consecutivePollFails == 1 || consecutivePollFails == OFFLINE_FAIL_THRESHOLD) {
+      Serial.println("[SYSTEM] Could not start API request; verify BACKEND_API_URL.");
+    }
+    if (consecutivePollFails >= OFFLINE_FAIL_THRESHOLD) {
+      systemApiWasOnline = false;
+    }
     pollHttp.end();
     return;
   }
@@ -9592,6 +10426,10 @@ void pollSchoolBell() {
   if (httpCode == HTTP_CODE_OK) {
     lastSuccessfulPollMs = millis();
     consecutivePollFails = 0;
+    if (!systemApiWasOnline) {
+      Serial.println("[SYSTEM] BellCraft API connected; live feed is responding.");
+    }
+    systemApiWasOnline = true;
     syncClockFromHttpDate(pollHttp.header("Date"));
 
     String response = pollHttp.getString();
@@ -9636,6 +10474,10 @@ void pollSchoolBell() {
     String kpHashIn     = doc["keypadPinHash"] | keypadPinHash;
     kpHashIn.toLowerCase();
     int kpAutoIn        = doc["keypadAutoLockSec"] | keypadAutoLockSec;
+    bool hasLampEnabled = doc.containsKey("lampControlEnabled") && !doc["lampControlEnabled"].isNull();
+    bool lampEnabledIn  = doc["lampControlEnabled"] | LAMP_CONTROL_ENABLED;
+    String lampStartIn  = doc["lampStartTime"] | "";
+    String lampEndIn    = doc["lampEndTime"] | "";
     if (kpAutoIn < 15) kpAutoIn = 15;
     if (kpAutoIn > 600) kpAutoIn = 600;
     String kpActId      = doc["keypadActionId"] | "";
@@ -9650,12 +10492,33 @@ void pollSchoolBell() {
     bool saveKpHashDirty = false;
     bool saveKpSecDirty = false;
     bool saveKpActDirty = false;
+    bool saveLampSettings = false;
+    bool lampEnabledSave = false;
+    String lampStartSave = "";
+    String lampEndSave = "";
     bool saveWebModeDirty = false;
     String saveWebModeVal = "";
     bool webModeDidChange = false;
     bool webModeForceMan  = false;
 
     lockState();
+    if (hasLampEnabled && LAMP_CONTROL_ENABLED && lampEnabledIn != lampControlEnabled) {
+      lampControlEnabled = lampEnabledIn;
+      saveLampSettings = true;
+    }
+    if (lampStartIn.length() > 0 && isValidLampTime(lampStartIn.c_str()) &&
+        strncmp(lampStartTime, lampStartIn.c_str(), sizeof(lampStartTime)) != 0) {
+      strlcpy(lampStartTime, lampStartIn.c_str(), sizeof(lampStartTime));
+      saveLampSettings = true;
+    }
+    if (lampEndIn.length() > 0 && isValidLampTime(lampEndIn.c_str()) &&
+        strncmp(lampEndTime, lampEndIn.c_str(), sizeof(lampEndTime)) != 0) {
+      strlcpy(lampEndTime, lampEndIn.c_str(), sizeof(lampEndTime));
+      saveLampSettings = true;
+    }
+    lampEnabledSave = lampControlEnabled;
+    lampStartSave = String(lampStartTime);
+    lampEndSave = String(lampEndTime);
     if (svcLockedIn != serviceLocked) {
       serviceLocked = svcLockedIn;
       saveSvcDirty = true;
@@ -9797,6 +10660,16 @@ void pollSchoolBell() {
       preferences.putString("kpHash", kpHashIn);
       Serial.println("[SECURITY] Keypad PIN hash updated & cached to NVS.");
     }
+    if (saveLampSettings) {
+      bool saved = preferences.putString("lampOn", lampStartSave) > 0;
+      saved = preferences.putString("lampOff", lampEndSave) > 0 && saved;
+      saved = preferences.putBool("lampEn", lampEnabledSave) && saved;
+      if (!saved) {
+        Serial.println("[LAMP NVS] Failed to save updated lamp settings.");
+      } else {
+        Serial.println("[LAMP NVS] Updated schedule saved.");
+      }
+    }
     if (saveKpSecDirty) preferences.putInt("kpLockSec", kpAutoIn);
     if (saveKpActDirty) preferences.putString("lastKpAct", kpActId);
     if (tzChanged) {
@@ -9879,8 +10752,11 @@ void pollSchoolBell() {
   } else {
     consecutivePollFails++;
     closePollSocket();
+    if (consecutivePollFails >= OFFLINE_FAIL_THRESHOLD) {
+      systemApiWasOnline = false;
+    }
     if (consecutivePollFails == 1 || consecutivePollFails == OFFLINE_FAIL_THRESHOLD) {
-      Serial.print("HTTP poll failed (Code ");
+      Serial.print("[SYSTEM] API poll failed (Code ");
       Serial.print(httpCode);
       if (consecutivePollFails >= OFFLINE_FAIL_THRESHOLD) {
         Serial.println(") - Autonomous EEPROM Failover ARMED immediately!");
@@ -9915,6 +10791,7 @@ void networkSyncTask(void* pvParameters) {
     if (doSaveModeAct) preferences.putUInt("hwModeSeq", seqSnap);
 
     if (wifiLinkUp && WiFi.status() == WL_CONNECTED) {
+      processPendingKeypadPinChange();
       syncNtpClock(false);
       unsigned long pollInterval = (consecutivePollFails >= OFFLINE_FAIL_THRESHOLD)
         ? OFFLINE_POLL_RETRY_MS
@@ -10189,6 +11066,7 @@ void hardwareControlTask(void* pvParameters) {
     checkHardwareButtons();
     pollHardwareKeypad();
     checkRingDuration();
+    updateLampSchedule(time(nullptr));
     applyPendingCloudCommands();
     checkOfflineSchedule();
     updateStatusLeds();
@@ -10202,10 +11080,11 @@ void setup() {
   setCpuFrequencyMhz(160); // 160MHz cuts ESP32 CPU heat/power ~35% while keeping TLS + RTOS blazing fast
   Serial.begin(115200);
   delay(200);
-  Serial.println("BellCraft Automatic School Bell - ESP32 Firmware V2.36 (2-Way Mode + Manual Ring + Lock)");
+  Serial.println("BellCraft Automatic School Bell - ESP32 Firmware V2.46 (Verified PIN Save + Wi-Fi Recovery)");
   sysMutex = xSemaphoreCreateMutex();
   initializeHardwareIndicators();
   initializeRelay();
+  initializeLampRelay();
   chipIdHex = getEsp32ChipId();
   Serial.println("Detected ESP32 Chip ID: " + chipIdHex);
   Serial.println("Configured School: " + String(SCHOOL_NAME));
@@ -10233,6 +11112,7 @@ void setup() {
     keypadUnlocked       = false; // Always boot locked when Keypad Lock is enabled
     timezoneOffsetMin    = preferences.getInt("tzOffset", timezoneOffsetMin);
     lastSyncedScheduleTs = preferences.getDouble("schedTs", 0.0);
+    loadLampSettingsFromNvs();
     String savedSchoolK  = preferences.getString("schoolKey", "");
     if (activeSchoolKey.length() < 2 && savedSchoolK.length() >= 2) {
       activeSchoolKey = savedSchoolK;
@@ -10272,6 +11152,12 @@ void loop() {
 }`;
               return (
                 <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-950 text-slate-100 overflow-hidden">
+    {!hardwareKeyIsValid && (
+      <p className="border-b border-amber-800 bg-amber-950/40 px-4 py-2 text-[11px] text-amber-200">
+        This school has no valid hardware key. Save its lamp settings or sync the
+        school before copying firmware.
+      </p>
+    )}
                   <div className="px-4 py-2.5 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
                     <span className="font-mono text-[11px] text-cyan-300 truncate">
                       Feed: {REALTIME_DB_URL}/hardwareFeeds/
@@ -10279,8 +11165,9 @@ void loop() {
                     </span>
                     <button
                       type="button"
+                      disabled={!backendUrlIsReachable || !hardwareKeyIsValid}
                       onClick={() => handleCopyValue('esp32-sketch', sketch)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-white cursor-pointer shrink-0"
+                      className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-semibold text-white cursor-pointer shrink-0"
                     >
                       {copiedKeyLabel === 'esp32-sketch' ? (
                         <>

@@ -78,6 +78,11 @@ export interface SchoolHardwareConfig {
   deviceKey: string;
   enabled: boolean;
   relayPin: number;
+  lampRelayPin?: number;
+  lampRelayActiveLow?: boolean;
+  lampControlEnabled?: boolean;
+  lampStartTime?: string;
+  lampEndTime?: string;
   defaultDurationSec: number;
   timezoneOffsetMinutes: number;
   updatedAtMs: number;

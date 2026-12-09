@@ -11,7 +11,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test tests/schedule-time.test.ts tests/inquiry-rate-limit.test.ts"
+    "test": "tsx --test tests/schedule-time.test.ts tests/inquiry-rate-limit.test.ts tests/lamp-schedule.test.ts tests/keypad-pin.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

@@ -222,6 +222,11 @@ function normalizeHardwareState(schoolId: string, raw: unknown): SchoolHardwareS
     deviceKey,
     enabled: Boolean(cfgRaw.enabled ?? true),
     relayPin: Math.max(0, Math.min(48, Math.round(Number(cfgRaw.relayPin ?? 2)))),
+    lampRelayPin: Math.max(0, Math.min(39, Math.round(Number(cfgRaw.lampRelayPin ?? 18)))),
+    lampRelayActiveLow: Boolean(cfgRaw.lampRelayActiveLow ?? true),
+    lampControlEnabled: Boolean(cfgRaw.lampControlEnabled ?? true),
+    lampStartTime: normalizeHardwareTime(cfgRaw.lampStartTime, '08:00'),
+    lampEndTime: normalizeHardwareTime(cfgRaw.lampEndTime, '06:00'),
     defaultDurationSec: Math.max(1, Math.min(60, Math.round(Number(cfgRaw.defaultDurationSec ?? 5)))),
     timezoneOffsetMinutes: Number.isFinite(Number(cfgRaw.timezoneOffsetMinutes))
       ? Number(cfgRaw.timezoneOffsetMinutes)
@@ -288,9 +293,57 @@ function normalizeHardwareState(schoolId: string, raw: unknown): SchoolHardwareS
   };
 }
 
+function mergeLampSettings(
+  hardware: SchoolHardwareState | undefined,
+  raw: unknown
+): SchoolHardwareState | undefined {
+  if (!hardware || !raw || typeof raw !== 'object') return hardware;
+  const settings = raw as Record<string, unknown>;
+  return {
+    ...hardware,
+    config: {
+      ...hardware.config,
+      lampRelayPin: Math.max(0, Math.min(39, Math.round(Number(settings.lampRelayPin ?? hardware.config.lampRelayPin ?? 18)))),
+      lampRelayActiveLow: Boolean(settings.lampRelayActiveLow ?? hardware.config.lampRelayActiveLow ?? true),
+      lampControlEnabled: Boolean(settings.lampControlEnabled ?? hardware.config.lampControlEnabled ?? true),
+      lampStartTime: normalizeHardwareTime(settings.lampStartTime, hardware.config.lampStartTime ?? '08:00'),
+      lampEndTime: normalizeHardwareTime(settings.lampEndTime, hardware.config.lampEndTime ?? '06:00'),
+    },
+  };
+}
+
 function clampString(value: unknown, maxLen: number): string {
   if (typeof value !== 'string') return '';
   return value.trim().slice(0, maxLen);
+}
+
+function normalizeHardwareTime(value: unknown, fallback: string): string {
+  return typeof value === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value)
+    ? value
+    : fallback;
+}
+
+function createLampSettingsRecord(
+  schoolId: string,
+  config: Pick<
+    SchoolHardwareConfig,
+    | 'lampControlEnabled'
+    | 'lampRelayPin'
+    | 'lampRelayActiveLow'
+    | 'lampStartTime'
+    | 'lampEndTime'
+  >,
+  updatedAtMs: number
+): Record<string, string | number | boolean> {
+  return {
+    schoolId,
+    lampControlEnabled: config.lampControlEnabled ?? true,
+    lampRelayPin: config.lampRelayPin ?? 18,
+    lampRelayActiveLow: config.lampRelayActiveLow ?? true,
+    lampStartTime: normalizeHardwareTime(config.lampStartTime, '08:00'),
+    lampEndTime: normalizeHardwareTime(config.lampEndTime, '06:00'),
+    updatedAtMs,
+  };
 }
 
 function normalizeDays(raw: unknown): Weekday[] {
@@ -343,6 +396,28 @@ async function authenticatedApiFetch(input: RequestInfo | URL, init: RequestInit
     throw new ApiAuthorizationError(body.error || 'The signed-in user is not authorized for this API.');
   }
   return response;
+}
+
+async function syncHardwareBridgeRecord(
+  schoolId: string,
+  payload: Record<string, unknown>
+): Promise<void> {
+  const response = await authenticatedApiFetch(
+    `/api/hardware/${encodeURIComponent(schoolId)}/sync`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }
+  );
+  const result = (await response.json().catch(() => null)) as
+    | { ok?: unknown; error?: unknown }
+    | null;
+  if (!response.ok || result?.ok !== true) {
+    const message =
+      typeof result?.error === 'string' ? result.error : `HTTP ${response.status}`;
+    throw new Error(`Hardware server sync failed: ${message}`);
+  }
 }
 
 function isFirebaseAdmin(firebaseUser: User | null): boolean {
@@ -683,6 +758,24 @@ export async function initializeRealtimeDatabaseTables(): Promise<{
   const current = await requireAuthenticatedUser();
   await resolveAssignedUserProfile(current);
   const schools = await listSchools();
+  await Promise.all(
+    schools.map(async (school) => {
+      const path = `lampSettings/${school.id}`;
+      const existing = await fastRtdbGet<Record<string, unknown>>(path);
+      if (existing.exists) return;
+      const config = school.hardware?.config ?? {
+        lampControlEnabled: true,
+        lampRelayPin: 18,
+        lampRelayActiveLow: true,
+        lampStartTime: '08:00',
+        lampEndTime: '06:00',
+      };
+      await set(
+        ref(rtdb, path),
+        createLampSettingsRecord(school.id, config, Date.now())
+      );
+    })
+  );
   return {
     schoolCount: schools.length,
     databaseUrl: REALTIME_DB_URL,
@@ -720,13 +813,20 @@ export async function listSchools(): Promise<SchoolConfig[]> {
           let scheduleCount = 0;
           let userCount = 0;
           let primaryEmail: string | undefined;
+          let rawLampSettings: Record<string, unknown> | null = null;
           try {
-            const [schSnap, staffSnap] = await Promise.all([
+            const [schSnap, staffSnap, lampSettingsSnap] = await Promise.all([
               fastRtdbGet<Record<string, unknown>>(`schedules/${schoolId}`, { shallow: true }),
               isAdmin
                 ? fastRtdbGet<Record<string, { email?: unknown }>>(`schoolUsers/${schoolId}`)
                 : Promise.resolve(null),
+              fastRtdbGet<Record<string, unknown>>(`lampSettings/${schoolId}`).catch((error: unknown) => {
+                console.error(`Failed to load separate lamp settings for ${schoolId}:`, error);
+                return null;
+              }),
             ]);
+            rawLampSettings =
+              lampSettingsSnap?.exists && lampSettingsSnap.val ? lampSettingsSnap.val : null;
             if (schSnap.exists && schSnap.val) {
               scheduleCount = Object.keys(schSnap.val).length;
             }
@@ -767,7 +867,10 @@ export async function listSchools(): Promise<SchoolConfig[]> {
             scheduleCount,
             userCount,
             ...(primaryEmail ? { primaryEmail } : {}),
-            hardware: normalizeHardwareState(schoolId, d.hardware),
+            hardware: mergeLampSettings(
+              normalizeHardwareState(schoolId, d.hardware),
+              rawLampSettings
+            ),
           };
         })
     );
@@ -800,30 +903,42 @@ export async function createSchool(
     deviceKey: createDeviceKey(),
     enabled: true,
     relayPin: 2,
+    lampRelayPin: 18,
+    lampRelayActiveLow: true,
+    lampControlEnabled: true,
+    lampStartTime: '08:00',
+    lampEndTime: '06:00',
     defaultDurationSec: 5,
     timezoneOffsetMinutes: 120,
     updatedAtMs: now,
   };
 
   try {
-    await set(ref(rtdb, path), {
-      id: schoolId,
-      ownerId: uid,
-      schoolName: cleanName,
-      campusLocation: cleanLocation.length >= 2 ? cleanLocation : 'Main Campus',
-      activeProfile: 'Studying',
-      autoRingEnabled: true,
-      masterVolume: 85,
-      serviceLocked: false,
-      hardware: {
-        config: initialHardwareConfig,
-        status: {
-          relayState: 'UNKNOWN',
+    await update(ref(rtdb), {
+      [path]: {
+        id: schoolId,
+        ownerId: uid,
+        schoolName: cleanName,
+        campusLocation: cleanLocation.length >= 2 ? cleanLocation : 'Main Campus',
+        activeProfile: 'Studying',
+        autoRingEnabled: true,
+        masterVolume: 85,
+        serviceLocked: false,
+        hardware: {
+          config: initialHardwareConfig,
+          status: {
+            relayState: 'UNKNOWN',
+          },
+          lastSyncedAtMs: now,
         },
-        lastSyncedAtMs: now,
+        createdAtMs: now,
+        updatedAtMs: now,
       },
-      createdAtMs: now,
-      updatedAtMs: now,
+      [`lampSettings/${schoolId}`]: createLampSettingsRecord(
+        schoolId,
+        initialHardwareConfig,
+        now
+      ),
     });
 
     return {
@@ -862,6 +977,7 @@ export async function deleteSchool(schoolId: string): Promise<void> {
       [`zones/${schoolId}`]: null,
       [`logs/${schoolId}`]: null,
       [`schoolUsers/${schoolId}`]: null,
+      [`lampSettings/${schoolId}`]: null,
       [path]: null,
     });
   } catch (error) {
@@ -887,13 +1003,19 @@ export async function fetchSchoolWorkspace(schoolId: string): Promise<SchoolWork
   const staffPath = `schoolUsers/${resolvedSchoolId}`;
 
   try {
-    const [schoolSnap, schedulesSnap, logsSnap, staffSnap] = await Promise.all([
+    const [schoolSnap, schedulesSnap, logsSnap, staffSnap, lampSettingsSnap] = await Promise.all([
       fastRtdbGet<Record<string, unknown>>(schoolPath),
       fastRtdbGet<Record<string, Record<string, unknown>>>(schedulesPath),
       fastRtdbGet<Record<string, Record<string, unknown>>>(logsPath, { limitToLast: 5 }),
       isFirebaseAdmin(current)
         ? fastRtdbGet<Record<string, Record<string, unknown>>>(staffPath)
         : Promise.resolve(null),
+      fastRtdbGet<Record<string, unknown>>(`lampSettings/${resolvedSchoolId}`).catch(
+        (error: unknown) => {
+          console.error(`Failed to load separate lamp settings for ${resolvedSchoolId}:`, error);
+          return null;
+        }
+      ),
     ]);
 
     if (!schoolSnap.exists || !schoolSnap.val) {
@@ -927,7 +1049,10 @@ export async function fetchSchoolWorkspace(schoolId: string): Promise<SchoolWork
       masterVolume: Number(sd.masterVolume ?? 85),
       serviceLocked: resolvedLocked,
       serviceLockedAtMs: rawLockedAtMs,
-      hardware: normalizeHardwareState(resolvedSchoolId, sd.hardware),
+      hardware: mergeLampSettings(
+        normalizeHardwareState(resolvedSchoolId, sd.hardware),
+        lampSettingsSnap?.exists ? lampSettingsSnap.val : null
+      ),
     };
 
     let schedules: BellSchedule[] = [];
@@ -2411,6 +2536,11 @@ export async function ensureSchoolHardwareInitialized(
     deviceKey: createDeviceKey(),
     enabled: true,
     relayPin: 2,
+    lampRelayPin: 18,
+    lampRelayActiveLow: true,
+    lampControlEnabled: true,
+    lampStartTime: '08:00',
+    lampEndTime: '06:00',
     defaultDurationSec: 5,
     timezoneOffsetMinutes: -new Date().getTimezoneOffset(),
     updatedAtMs: now,
@@ -2420,12 +2550,21 @@ export async function ensureSchoolHardwareInitialized(
     lastSyncedAtMs: now,
   });
   await Promise.all([
+    set(
+      ref(rtdb, `lampSettings/${school.id}`),
+      createLampSettingsRecord(school.id, config, now)
+    ),
     set(ref(rtdb, `hardwareFeeds/${config.deviceKey}/config`), {
       schoolId: school.id,
       schoolName: school.schoolName,
       deviceId: config.deviceId,
       enabled: config.enabled,
       relayPin: config.relayPin,
+      lampRelayPin: config.lampRelayPin,
+      lampRelayActiveLow: config.lampRelayActiveLow,
+      lampControlEnabled: config.lampControlEnabled,
+      lampStartTime: config.lampStartTime,
+      lampEndTime: config.lampEndTime,
       defaultDurationSec: config.defaultDurationSec,
       timezoneOffsetMinutes: config.timezoneOffsetMinutes,
     }),
@@ -2436,6 +2575,9 @@ export async function ensureSchoolHardwareInitialized(
       autoRingEnabled: school.autoRingEnabled,
       activeProfile: school.activeProfile,
       serviceLocked: Boolean(school.serviceLocked),
+      lampControlEnabled: config.lampControlEnabled,
+      lampStartTime: config.lampStartTime,
+      lampEndTime: config.lampEndTime,
       timezoneOffsetMinutes: config.timezoneOffsetMinutes,
       updatedAtMs: now,
     }),
@@ -2469,6 +2611,17 @@ export async function saveSchoolHardwareConfig(
       0,
       Math.min(48, Math.round(Number(patch.relayPin ?? currentConfig?.relayPin ?? 2)))
     ),
+    lampRelayPin: Math.max(
+      0,
+      Math.min(39, Math.round(Number(patch.lampRelayPin ?? currentConfig?.lampRelayPin ?? 18)))
+    ),
+    lampRelayActiveLow: patch.lampRelayActiveLow ?? currentConfig?.lampRelayActiveLow ?? true,
+    lampControlEnabled: patch.lampControlEnabled ?? currentConfig?.lampControlEnabled ?? true,
+    lampStartTime: normalizeHardwareTime(
+      patch.lampStartTime ?? currentConfig?.lampStartTime,
+      '08:00'
+    ),
+    lampEndTime: normalizeHardwareTime(patch.lampEndTime ?? currentConfig?.lampEndTime, '06:00'),
     defaultDurationSec: Math.max(
       1,
       Math.min(
@@ -2479,6 +2632,17 @@ export async function saveSchoolHardwareConfig(
     timezoneOffsetMinutes: Number.isFinite(Number(patch.timezoneOffsetMinutes))
       ? Number(patch.timezoneOffsetMinutes)
       : (currentConfig?.timezoneOffsetMinutes ?? 120),
+    keypadLockEnabled: patch.keypadLockEnabled ?? currentConfig?.keypadLockEnabled ?? false,
+    ...(patch.keypadPinHash ?? currentConfig?.keypadPinHash
+      ? { keypadPinHash: patch.keypadPinHash ?? currentConfig?.keypadPinHash }
+      : {}),
+    ...(patch.keypadPinLength ?? currentConfig?.keypadPinLength
+      ? { keypadPinLength: patch.keypadPinLength ?? currentConfig?.keypadPinLength }
+      : {}),
+    keypadAutoLockSec: patch.keypadAutoLockSec ?? currentConfig?.keypadAutoLockSec ?? 45,
+    ...(patch.keypadUpdatedAtMs ?? currentConfig?.keypadUpdatedAtMs
+      ? { keypadUpdatedAtMs: patch.keypadUpdatedAtMs ?? currentConfig?.keypadUpdatedAtMs }
+      : {}),
     updatedAtMs: now,
   };
 
@@ -2488,11 +2652,20 @@ export async function saveSchoolHardwareConfig(
       lastSyncedAtMs: now,
     });
     await Promise.all([
+      set(
+        ref(rtdb, `lampSettings/${schoolId}`),
+        createLampSettingsRecord(schoolId, nextConfig, now)
+      ),
       set(ref(rtdb, `hardwareFeeds/${nextConfig.deviceKey}/config`), {
         schoolId,
         deviceId: nextConfig.deviceId,
         enabled: nextConfig.enabled,
         relayPin: nextConfig.relayPin,
+        lampRelayPin: nextConfig.lampRelayPin,
+        lampRelayActiveLow: nextConfig.lampRelayActiveLow,
+        lampControlEnabled: nextConfig.lampControlEnabled,
+        lampStartTime: nextConfig.lampStartTime,
+        lampEndTime: nextConfig.lampEndTime,
         defaultDurationSec: nextConfig.defaultDurationSec,
         timezoneOffsetMinutes: nextConfig.timezoneOffsetMinutes,
         updatedAtMs: now,
@@ -2501,6 +2674,11 @@ export async function saveSchoolHardwareConfig(
         schoolId,
         enabled: nextConfig.enabled,
         relayPin: nextConfig.relayPin,
+        lampRelayPin: nextConfig.lampRelayPin,
+        lampRelayActiveLow: nextConfig.lampRelayActiveLow,
+        lampControlEnabled: nextConfig.lampControlEnabled,
+        lampStartTime: nextConfig.lampStartTime,
+        lampEndTime: nextConfig.lampEndTime,
         timezoneOffsetMinutes: nextConfig.timezoneOffsetMinutes,
         updatedAtMs: now,
       }),
@@ -2508,16 +2686,25 @@ export async function saveSchoolHardwareConfig(
     if (currentConfig?.deviceKey && currentConfig.deviceKey !== nextConfig.deviceKey) {
       await remove(ref(rtdb, `hardwareFeeds/${currentConfig.deviceKey}`));
     }
-
-    return {
-      config: nextConfig,
-      command: null,
-      status: { online: false, lastHeartbeatMs: null, relayState: 'UNKNOWN' },
-      lastSyncedAtMs: now,
-    };
   } catch (error) {
     handleDatabaseError(error, OperationType.UPDATE, `schools/${schoolId}/hardware`);
   }
+
+  try {
+    await syncHardwareBridgeRecord(schoolId, { config: nextConfig });
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      `Settings were saved to Firebase, but the BellCraft server registration failed: ${detail}`
+    );
+  }
+
+  return {
+    config: nextConfig,
+    command: null,
+    status: { online: false, lastHeartbeatMs: null, relayState: 'UNKNOWN' },
+    lastSyncedAtMs: now,
+  };
 }
 
 const schoolMetaCache = new Map<
@@ -2651,6 +2838,7 @@ export interface HardwareSyncResult {
   schoolKey: string;
   timezoneOffsetMinutes: number;
   dbSynced: boolean;
+  serverSyncError?: string;
 }
 
 export function findCurrentActiveSchedule(
@@ -2805,16 +2993,8 @@ export async function syncHardwareScheduleSnapshot(
   const browserTzOffsetMin = -new Date().getTimezoneOffset();
   const hw = school.hardware?.config?.deviceKey
     ? school.hardware
-    : await ensureSchoolHardwareInitialized(school).catch(() => null);
-  const config: SchoolHardwareConfig = hw?.config ?? {
-    deviceId: createDeviceId(school.id),
-    deviceKey: '',
-    enabled: true,
-    relayPin: 2,
-    defaultDurationSec: 5,
-    timezoneOffsetMinutes: browserTzOffsetMin,
-    updatedAtMs: Date.now(),
-  };
+    : await ensureSchoolHardwareInitialized(school);
+  const config = hw.config;
 
   const resolvedTzOffset = browserTzOffsetMin;
   const now = Date.now();
@@ -2857,19 +3037,21 @@ export async function syncHardwareScheduleSnapshot(
     }
   }
 
-  // 1. Sync to Express Server Hardware Bridge
-  authenticatedApiFetch(`/api/hardware/${encodeURIComponent(school.id)}/sync`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
+  // 1. Register the device key with the Express server before reporting the snapshot as synced.
+  let serverSyncError: string | undefined;
+  try {
+    await syncHardwareBridgeRecord(school.id, {
       schoolName: school.schoolName,
       activeProfile: school.activeProfile,
       autoRingEnabled: school.autoRingEnabled,
       serviceLocked: resolvedLocked,
       config: { ...config, timezoneOffsetMinutes: resolvedTzOffset },
       schedules: sanitizedSchedules,
-    }),
-  }).catch(() => {});
+    });
+  } catch (error) {
+    serverSyncError = error instanceof Error ? error.message : String(error);
+    console.error('Hardware bridge server sync failed:', error);
+  }
 
   // 2. Persist snapshot in RTDB (write schedules BEFORE live.schedulesUpdatedAtMs to avoid read race)
   let dbSynced = false;
@@ -2918,6 +3100,9 @@ export async function syncHardwareScheduleSnapshot(
         serviceLocked: resolvedLocked,
         enabled: resolvedLocked ? false : config.enabled,
         relayPin: config.relayPin,
+        lampControlEnabled: Boolean(config.lampControlEnabled ?? true),
+        lampStartTime: normalizeHardwareTime(config.lampStartTime, '08:00'),
+        lampEndTime: normalizeHardwareTime(config.lampEndTime, '06:00'),
         timezoneOffsetMinutes: resolvedTzOffset,
         keypadLockEnabled: Boolean(config.keypadLockEnabled ?? false),
         ...(config.keypadPinHash ? { keypadPinHash: config.keypadPinHash } : {}),
@@ -2992,7 +3177,12 @@ export async function syncHardwareScheduleSnapshot(
           : Promise.resolve(false),
       ]);
 
-      dbSynced = schedOk && feedScheduleOk && (restLiveOk || sdkLiveOk) && feedLiveOk;
+      dbSynced =
+        !serverSyncError &&
+        schedOk &&
+        feedScheduleOk &&
+        (restLiveOk || sdkLiveOk) &&
+        feedLiveOk;
     } catch (error) {
       console.error('Hardware schedule snapshot sync failed:', error);
       dbSynced = false;
@@ -3010,6 +3200,7 @@ export async function syncHardwareScheduleSnapshot(
     schoolKey,
     timezoneOffsetMinutes: resolvedTzOffset,
     dbSynced,
+    ...(serverSyncError ? { serverSyncError } : {}),
   };
 }
 
