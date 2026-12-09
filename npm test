@@ -1,0 +1,29 @@
+warning: in the working copy of '.env.example', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of '.gitignore', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'README.md', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'backend/server.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'database/data/bellcraft-db.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'database/data/hardware-bridge.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'frontend/components/BellScheduleModal.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'frontend/components/ConsolePage.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'frontend/components/HomePage.tsx', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'frontend/services/schoolBellService.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'frontend/types.ts', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'package-lock.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'package.json', LF will be replaced by CRLF the next time Git touches it
+ .env.example                              |   13 [32m+[m
+ .gitignore                                |    1 [32m+[m
+ README.md                                 |   37 [32m+[m[31m-[m
+ backend/server.ts                         | 1607 [32m++++++++++++++++++++[m[31m---------[m
+ database/data/bellcraft-db.json           |    1 [31m-[m
+ database/data/hardware-bridge.json        |   14 [32m+[m[31m-[m
+ database/database.rules.json              |   47 [32m+[m[31m-[m
+ frontend/components/BellScheduleModal.tsx |   26 [32m+[m[31m-[m
+ frontend/components/ConsolePage.tsx       |  437 [32m++++[m[31m----[m
+ frontend/components/HomePage.tsx          |   21 [32m+[m[31m-[m
+ frontend/services/schoolBellService.ts    |  677 [32m++++++++[m[31m----[m
+ frontend/types.ts                         |    2 [32m+[m[31m-[m
+ frontend/utils/scheduleTime.ts            |   33 [32m+[m[31m-[m
+ package-lock.json                         |  902 [32m+++++++++++++++[m[31m-[m
+ package.json                              |   15 [32m+[m[31m-[m
+ 15 files changed, 2850 insertions(+), 983 deletions(-)
